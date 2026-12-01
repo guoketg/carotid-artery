@@ -108,6 +108,20 @@ def boundary_seg_loss_parts(out, label, base, boundary, bl_w, ce_loss, dice_loss
     return l_main + bl_w * boundary(out, label), l_ce
 
 
+def bw_ce_dice_parts(out, label, ce_bw, dice_loss):
+    """A0 基础项的边界带加权版（2026-12-01，split 之上验证损失用）。
+
+    `--loss bw_ce_dice` 与 `--loss rhd --rhd_base bw_ce_dice` 共用这一段算式：
+    CE 逐像素权重 = 1 + λ·band（band 由 GT 膨胀−腐蚀差加宽 ±radius 像素），
+    Dice 与 A0 完全相同，两项各 1.0。二分类下 softmax CE 的逐像素均值与
+    BCEWithLogits 的均值同量纲，所以相对 A0 基线是单变量（只多了 CE 的边界带加权）。
+    返回 (总损失, ce 分项, dice 分项)。
+    """
+    l_ce = ce_bw(out, label.long())
+    l_dice = dice_loss(out, label, softmax=True)
+    return l_ce + l_dice, l_ce, l_dice
+
+
 def boundary_weight_at(epoch, max_epoch, sched='const', w0=0.0, w1=5.0,
                        start=0.0, frac=0.7):
     """Boundary 项的动态权重 w_B(t)（2026-11-27，导师要求「起始小、末段大」）。
@@ -589,7 +603,13 @@ def trainer_synapse(args, model, snapshot_path):
             'frac': float(getattr(args, 'rhd_ramp_frac', 0.7)),
         }
         # 基础项口径：ce_dice（历史 0.5CE+0.5Dice）/ bce_dice_sum（A0，2026-11-21 起）
+        # bw_ce_dice（2026-12-01）：A0 基础项 + GT 边界带加权 CE（单变量，split 之上验损失用）
         rhd_base = getattr(args, 'rhd_base', 'ce_dice')
+        ce_bw = None
+        if rhd_base == 'bw_ce_dice':
+            from utils import BoundaryWeightedCELoss
+            ce_bw = BoundaryWeightedCELoss(lam=float(getattr(args, 'cbw_lambda', 3.0)),
+                                           radius=int(getattr(args, 'cbw_radius', 2)))
         # 门控加权（2026-11-25）：掩码取自 FGR 的门控高频响应（networks/fgr.py 的
         # last_gated_hf），形状 (B,1,H,W)，逐图按最大值归一后在 [0,1]，w = 1 + gamma·m
         rhd_gate = int(getattr(args, 'rhd_gate', 0))
@@ -623,7 +643,9 @@ def trainer_synapse(args, model, snapshot_path):
 
         def seg_loss(out, label):
             """基础项 + rhd_w·区域 HD 项（两侧距离剖面按各自质量归一）。"""
-            if rhd_base == 'bce_dice_sum':
+            if rhd_base == 'bw_ce_dice':
+                l_main, l_ce, l_dice = bw_ce_dice_parts(out, label, ce_bw, dice_loss)
+            elif rhd_base == 'bce_dice_sum':
                 l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
             else:
                 l_ce = ce_loss(out, label[:].long())
@@ -685,6 +707,18 @@ def trainer_synapse(args, model, snapshot_path):
             l_bd = band_dice_loss(out, label, tau=bd_tau)
             seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_bd.detach())
             return l_main + bd_w * l_bd, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'bw_ce_dice':
+        # 2026-12-01：A0 基础项 + GT 边界带加权 CE（只动 CE 的逐像素权重，单变量）。
+        from utils import BoundaryWeightedCELoss
+        ce_bw = BoundaryWeightedCELoss(lam=float(getattr(args, 'cbw_lambda', 3.0)),
+                                       radius=int(getattr(args, 'cbw_radius', 2)))
+
+        def seg_loss(out, label):
+            """边界带加权 CE + soft Dice，两项各 1.0（与 A0 的 BCE+Dice 同量纲）。"""
+            total, l_ce, l_dice = bw_ce_dice_parts(out, label, ce_bw, dice_loss)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach())
+            return total, l_ce
         seg_loss.parts = None
     elif loss_name == 'bndsoft':
         from utils import boundary_soft_ce

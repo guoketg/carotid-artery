@@ -207,6 +207,11 @@ parser.add_argument('--bnd_eps', type=float, default=0.25,
                          '0=退化为硬标签，0.5=带内目标恒为 (0.5,0.5)')
 parser.add_argument('--bnd_radius', type=int, default=1,
                     help='损失 C(bndsoft)：边界带半径（像素，1 = 3x3 内外环）')
+parser.add_argument('--cbw_lambda', type=float, default=3.0,
+                    help='--loss bw_ce_dice / --rhd_base bw_ce_dice 的边界带 CE 加权系数 λ'
+                         '（权重 1+λ·band；2026-12-01，split 之上验损失用）')
+parser.add_argument('--cbw_radius', type=int, default=2,
+                    help='--cbw_lambda 的边界带宽 ±radius 像素')
 parser.add_argument('--fds', type=int, default=0,
                     help='1 = Syn-Net Flux Deep Supervision：解码器 14²/28²/56² 三级辅助监督 '
                          '(0.2/0.3/0.5)，辅助 logits 上采样到 GT 分辨率算损失；仅 dual/split')
@@ -214,7 +219,7 @@ parser.add_argument('--loss', type=str, default='ce_dice',
                     choices=['ce_dice', 'ce_dice46', 'ce_dice_unc', 'weave5', 'weave4',
                              'bce_wiou', 'bce_iou_dice', 'focal', 'tversky', 'boundary',
                              'mom', 'bdice', 'farfp', 'bndsoft', 'cvartail', 'rhd', 'rhdcvar', 'sw',
-                             'bce_dice', 'bce_dice_sum'],
+                             'bce_dice', 'bce_dice_sum', 'bw_ce_dice'],
                     help='ce_dice = 0.5CE+0.5Dice（§0 口径）；ce_dice46 = 论文 Eq.(14) 的 0.4CE+0.6Dice；'
                          'ce_dice_unc = Kendall 同方差不确定性加权 CE+Dice（初值等价 0.5/0.5，额外对照）；'
                          'weave5 = WeaveSeg Eq.(12) 五项损失 1.0Mask+0.5L_fg+0.5L_bg+0.3L_tri+1.0L_uncert；'
@@ -229,7 +234,8 @@ parser.add_argument('--loss', type=str, default='ce_dice',
                          'rhd = 0.5CE+0.5Dice+rhd_w·区域 Hausdorff 距离项（#82，对两侧距离剖面回传）；'
                          'mom = A0 基础项 + mom_w·全局形状矩匹配（面积/质心/二阶矩，2026-11-27）；'
                          'bdice = A0 基础项 + bdice_w·容差带边界 Dice（只在 GT 轮廓 tau 带内算，'
-                         'boundary-IoU 软版，2026-11-27）')
+                         'boundary-IoU 软版，2026-11-27）；'
+                         'bw_ce_dice = A0 基础项 + GT 边界带加权 CE（--cbw_lambda/--cbw_radius，2026-12-01）')
 parser.add_argument('--sw_mode', type=str, default='', choices=['', 'echo', 'cnr', 'both',
                     'cluster_slice', 'cluster_patient'],
                     help='配合 --loss sw：样本级损失权重的来源。'
@@ -316,9 +322,11 @@ parser.add_argument('--edge_grad_w', type=float, default=0.0,
                     help='边缘梯度对齐项权重（1−|cos(∇p,∇I)|，按图像梯度幅值加权），默认 0 关闭')
 parser.add_argument('--edge_grad_smooth', type=int, default=1,
                     help='边缘梯度对齐前对图像做 3×3 均值平滑的次数（0 = 不平滑，超声散斑下不建议）')
-parser.add_argument('--rhd_base', type=str, default='ce_dice', choices=['ce_dice', 'bce_dice_sum'],
+parser.add_argument('--rhd_base', type=str, default='ce_dice',
+                    choices=['ce_dice', 'bce_dice_sum', 'bw_ce_dice'],
                     help='--loss rhd 的基础项口径：ce_dice = 历史 0.5CE+0.5Dice；'
-                         'bce_dice_sum = A0 口径（BCE+Dice 各 1.0），用于「A0 基线 → +RHD」单变量对照')
+                         'bce_dice_sum = A0 口径（BCE+Dice 各 1.0），用于「A0 基线 → +RHD」单变量对照；'
+                         'bw_ce_dice = A0 基础项 + GT 边界带加权 CE（2026-12-01，配 --cbw_lambda/--cbw_radius）')
 parser.add_argument('--rhd_gate', type=int, default=0,
                     help='门控加权区域 HD 项（2026-11-25）：只用 --loss rhd + --fgr 1 时可开；'
                          '权重 w = 1 + gamma·归一化(FGR 门控高频响应)，让距离项只在'
@@ -809,8 +817,8 @@ if args.fds and args.arch not in ('dual', 'split'):
     parser.error('--fds 只接了 dual/split 的解码器（baseline/unet 的解码器未挂三级辅助头）')
 if args.loss == 'bce_wiou' and args.arch not in ('baseline', 'dual', 'split'):
     parser.error('--loss bce_wiou 只接了 baseline/dual/split（unet 等复现网络未接）')
-if args.loss in ('farfp', 'bndsoft', 'cvartail', 'rhd', 'mom', 'bdice') and args.domain_loss:
-    parser.error('--loss farfp/bndsoft/cvartail/rhd 与 --domain_loss 互斥（否则 domain 分支会静默覆盖）')
+if args.loss in ('farfp', 'bndsoft', 'cvartail', 'rhd', 'mom', 'bdice', 'bw_ce_dice') and args.domain_loss:
+    parser.error('--loss farfp/bndsoft/cvartail/rhd/bw_ce_dice 与 --domain_loss 互斥（否则 domain 分支会静默覆盖）')
 if args.loss == 'rhd' and args.rhd_iters < 1:
     parser.error('--rhd_iters 必须 >= 1（0 会让距离项恒为 0）')
 if getattr(args, 'rhd_p', 4.0) < 1.0:
@@ -845,6 +853,13 @@ if (getattr(args, 'rhd_topk_shape', 'linear') != 'linear'
     parser.error('--rhd_topk_shape 只在 --loss rhd --rhd_profile topk 下生效')
 if args.loss != 'rhd' and args.rhd_base != 'ce_dice':
     parser.error('--rhd_base 只在 --loss rhd 下生效，请同时给 --loss rhd')
+if ((getattr(args, 'cbw_lambda', 3.0) != 3.0 or getattr(args, 'cbw_radius', 2) != 2)
+        and args.loss != 'bw_ce_dice'
+        and not (args.loss == 'rhd' and args.rhd_base == 'bw_ce_dice')):
+    parser.error('--cbw_lambda/--cbw_radius 只在 --loss bw_ce_dice 或 '
+                 '--loss rhd --rhd_base bw_ce_dice 下生效')
+if getattr(args, 'cbw_lambda', 3.0) < 0 or getattr(args, 'cbw_radius', 2) < 0:
+    parser.error('--cbw_lambda / --cbw_radius 不能为负')
 if args.loss != 'cvartail' and getattr(args, 'tl_base', 'ce_dice') != 'ce_dice':
     parser.error('--tl_base 只在 --loss cvartail 下生效，请同时给 --loss cvartail')
 if args.loss != 'rhdcvar' and (args.hyb_w_in != 0.65 or args.hyb_w_far != 0.07
@@ -1107,6 +1122,9 @@ if __name__ == "__main__":
                 snapshot_path += '_F%sM%d' % (args.far_w, args.far_margin)
             if args.loss == 'bndsoft' and (args.bnd_eps != 0.25 or args.bnd_radius != 1):
                 snapshot_path += '_E%sR%d' % (args.bnd_eps, args.bnd_radius)
+            if args.loss == 'bw_ce_dice' and (args.cbw_lambda != 3.0 or args.cbw_radius != 2):
+                # 扫参时非默认 λ/radius 必须进目录名，避免同损失多次 sweep 互相覆盖
+                snapshot_path += '_L%sR%d' % (args.cbw_lambda, args.cbw_radius)
             if args.loss == 'cvartail':
                 snapshot_path += '_W%sQ%sA%s' % (args.tl_w, args.tl_q, args.tl_area_w)
                 if getattr(args, 'tl_base', 'ce_dice') != 'ce_dice':
@@ -1122,6 +1140,8 @@ if __name__ == "__main__":
                 if args.rhd_base != 'ce_dice':
                     # A0 基础项之上的 RHD 与历史 0.5CE+0.5Dice 版本绝不能混目录
                     snapshot_path += '_' + args.rhd_base.replace('_', '')
+                    if args.rhd_base == 'bw_ce_dice' and (args.cbw_lambda != 3.0 or args.cbw_radius != 2):
+                        snapshot_path += '_L%sR%d' % (args.cbw_lambda, args.cbw_radius)
                 if getattr(args, 'rhd_gate', 0):
                     # 门控加权版必须与无门版分目录（同一格成对对照）
                     snapshot_path += '_gG%s' % args.rhd_gate_gamma
