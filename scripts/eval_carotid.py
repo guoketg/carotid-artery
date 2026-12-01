@@ -25,7 +25,7 @@ from networks.vit_seg_modeling import CONFIGS, VisionTransformer
 
 
 def build_model(args):
-    """与 train.py 的构造分支保持一致（baseline/dual/fusion + edge_in/ddbe），
+    """与 train.py 的构造分支保持一致（baseline/dual/fusion + ddbe），
     评估用不到预训练权重加载（直接 load_state_dict 全量覆盖）。"""
     config = copy.deepcopy(CONFIGS[args.vit_name])
     config.n_classes = 2
@@ -36,19 +36,14 @@ def build_model(args):
     if args.arch == "unet":
         from networks.unet import UNet
         return UNet(in_channels=1, num_classes=2,
-                    edge_in=bool(args.edge_in), edge_op=args.edge_op,
                     ddbe_level=args.ddbe,
                     asr=bool(args.asr),
                     fgr=bool(args.fgr), fgr_mode=args.fgr_mode,
                     fgr_pos=args.fgr_pos,
-                    couple=bool(args.fgr_ddbe_couple),
-                    edge_branch=bool(getattr(args, "edge_branch", 0)))
+                    couple=bool(args.fgr_ddbe_couple))
     if args.arch == "wmren":
         from networks.unet_wmren import UNetWMREN
         return UNetWMREN(in_channels=1, num_classes=2)
-    if args.arch == "gobletnet":
-        from networks.gobletnet import GobletNet
-        return GobletNet(in_channels=1, num_classes=2, hf_lambda=args.hf_lambda)
     if args.arch == "dual":
         from networks.dual_encoder_model import DualEncoderTransUNet
         return DualEncoderTransUNet(config, img_size=args.img_size, num_classes=2,
@@ -58,7 +53,6 @@ def build_model(args):
                                     side_pretrained=bool(args.side_pretrained),
                                     cross_scale=bool(args.cross_scale),
                                     main_input=args.main_input,
-                                    edge_in=bool(args.edge_in),
                                     fds=bool(args.fds))
     if args.arch == "split":
         from networks.split_encoder_model import SplitLocalGlobalTransUNet
@@ -72,11 +66,8 @@ def build_model(args):
         return WaveletTransUNet(config, img_size=args.img_size, num_classes=2,
                                 fusion=args.fusion, heads=args.heads)
     return VisionTransformer(config, img_size=args.img_size, num_classes=2,
-                             edge_in=bool(args.edge_in), ddbe_level=args.ddbe,
-                             hf_branch=bool(args.hf_branch),
-                             hf_lambda=args.hf_lambda,
-                             head_hr=bool(getattr(args, "head_hr", 0)),
-                             edge_branch=bool(getattr(args, "edge_branch", 0)))
+                             ddbe_level=args.ddbe,
+                             head_hr=bool(getattr(args, "head_hr", 0)))
 
 
 def load_net(args, ckpt):
@@ -223,14 +214,10 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--subset", required=True, choices=["SPARC", "Zhongnan"])
     p.add_argument("--use_wavelet", type=int, default=0)
-    p.add_argument("--edge_in", type=int, default=0)
-    p.add_argument("--edge_op", default="wavelet",
-                   choices=["wavelet", "wavelet_lam"],
-                   help="输入级边缘图算子，与 train.py 同义（仅 unet 可换）")
     p.add_argument("--fusion", default="none", choices=["none", "se", "cross"])
     p.add_argument("--heads", type=int, default=4)
     p.add_argument("--arch", default="baseline",
-                   choices=["baseline", "dual", "split", "unet", "gobletnet", "wmren"])
+                   choices=["baseline", "dual", "split", "unet", "wmren"])
     p.add_argument("--levels", default="1,2,3,4")
     p.add_argument("--fuse_op", default="auto",
                    choices=["auto", "window", "global", "gate", "concat", "deform", "aff", "frc", "frc_s"])
@@ -251,12 +238,8 @@ def main():
                    help="1 = 编码器 FGR 谱门投递到解码器同级 DDBE（零参数接口）。"
                         "注意：该开关不改变 state_dict，权重文件本身看不出差异，"
                         "评估时必须与训练命令逐字一致，否则会静默用错前向")
-    p.add_argument("--hf_branch", type=int, default=0, help="1 = GobletNet 式 HF 支 + FAM，与 train.py 同义（仅 baseline）")
-    p.add_argument("--hf_lambda", type=float, default=0.3, help="HF 图低频回灌权重 λ，与 train.py 同义")
     p.add_argument("--head_hr", type=int, default=0,
                    help="1 = 解码器 224² 级接原图全分辨率证据支路，与 train.py 同义（仅 baseline）")
-    p.add_argument("--edge_branch", type=int, default=0,
-                   help="1 = 边缘监督分支（共享编码器 + 双解码器），与 train.py 同义（unet/baseline）")
     p.add_argument("--fds", type=int, default=0, help="1 = 模型带三级 FDS 辅助头（仅 dual/split）")
     p.add_argument("--vit_name", default="R50-ViT-B_16")
     p.add_argument("--vit_layers", type=int, default=12, help="ViT 层数，与 train.py 同义")

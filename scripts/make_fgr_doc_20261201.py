@@ -278,7 +278,7 @@ body('本文说明 FGR 与 FGR-Cross 各自的做法与差别，并附本轮落�
 doc.add_paragraph('1　FGR 怎么做', style='Heading 1')
 body('FGR（Frequency-Gated Rewriter，频率门控改写器）挂在解码器每一级的输出点，输入输出同形。频带支的做法是：对本级特征 x 逐通道卷一枚 4 邻域 Laplacian 核（[[0,1,0],[1,-4,1],[0,1,0]]），取幅值、逐样本 z-score 标准化，2×2 均值池化到半分辨率，再双线性插值回原分辨率，得到 hf，仍是 C 通道。代码里三个"细节槽位"其实是同一幅幅值复制三份（`return ll, [d, d, d]`），前向时三项相加等于 3 倍的这一幅图，并不存在 Haar 的三个方向子带——这一点容易被写成 |LH|+|HL|+|HH|，是错的。低频 lf 取 Haar 低通的 LL 再上采样。两者拼成 2C 的频带支。')
 body('随后用固定的二维余弦基（FcaNet 的多谱通道注意力口径，4×4 频率网格共 16 个基循环分给各通道）与特征逐元素相乘再求和，把每个通道压成一个谱描述子标量，三份内容 x、hf、lf 拼起来就是 3C 维。一个线性层把这个 3C 向量映射成 2C 个门值，经 sigmoid 得到逐通道开关，只乘在频带支上，不乘主干；最后 1×1 卷积把 2C 混合回 C，加回原特征。')
-body('需要说明口径边界：这套实现不是 lapf。lapf 指全分辨率 Laplacian 幅值直通、不分解不降采样、也不带低频（代码里是 `laplacian_full_channels`，DDBE/WRDM 走的才是这条）；FGR 走的是 `laplacian_split_channels`，先池化到半分辨率再插值回填，并且 lf 仍是 Haar LL。若要改成 lapf 版，需要把 `_hf` 换成全分辨率直通并去掉 lf 支，属于改结构、需重跑。')
+body('需要说明口径边界：这套实现不是 lapf。lapf 指全分辨率 Laplacian 幅值直通、不分解不降采样、也不带低频（代码里是 `laplacian_full_channels`，DDBE/WRDM 走的才是这条）；FGR 当时走的是旧的 split 算子（已删除），先池化到半分辨率再插值回填，并且 lf 仍是 Haar LL。若要改成 lapf 版，需要把 `_hf` 换成全分辨率直通并去掉 lf 支，属于改结构、需重跑。')
 formula('y = x + Fuse1×1 ( σ(Linear(z)) ⊙ [hf, lf] )')
 body('其中 z 是 3C 维谱描述子，第 c 个分量由 [x, hf, lf] 的第 c 个通道与对应固定余弦基逐元素相乘再求和得到。')
 

@@ -209,5 +209,24 @@ class DDBE(nn.Module):
         return x + self.cbam(self.fuse(torch.cat(parts, dim=1)))
 
 
+class CBAMResidual(nn.Module):
+    """DDBE 末尾两步的对照臂：1×1（零初始化）+ CBAM，残差加回。
+
+    用途：回答「DDBE 的增益是否只来自融合后的 CBAM」。与 DDBE 同挂载点、同残差
+    形式，但不建 HF/LF/CTX 频带支。proj 零初始化保证起点与基线逐位等价；proj 的
+    梯度非零，CBAM 会在 proj 打开后被训练（不是死模块）。
+    """
+
+    def __init__(self, channels, reduction=8, kernel=7):
+        super().__init__()
+        self.proj = nn.Conv2d(channels, channels, 1)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+        self.cbam = CBAM(channels, reduction=reduction, kernel=kernel)
+
+    def forward(self, x):
+        return x + self.cbam(self.proj(x))
+
+
 # ACAM 已于 2026-11-20 按用户要求整体移除（不参与任何实验臂）；
 # 历史带 ACAM 的快照（_ddbe4_acam / _bdfr2 / _bdfr2_nod）不再被当前代码重建。

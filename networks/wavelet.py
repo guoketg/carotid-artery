@@ -53,16 +53,38 @@ def _standardize(x, eps=1e-6):
     return (x - mean) / std
 
 
+def laplacian_split_channels(x):
+    """模块内可替换 Haar 的拉普拉斯分解：(B,C,H,W) -> (LL, [D,D,D])。
+
+    接口与 `haar_dwt_channels` 逐位对齐（4 个子带、半分辨率、同通道数）：
+      - 高频基直接复用 4 邻域 Laplacian 幅值 + 逐样本 z-score；
+      - abs+标准化后 2×2 均值池化到半分辨率；
+      - LL 仍返回 Haar 低通，保证单变量替换只改高频基、不动低频通路；
+      - 三个细节槽共享同一幅幅值图，等价于「只要一个方向无关的拉普拉斯响应」。
+    零参数。历史 split 口径恢复用（2026-12-01 用户要求回撤删除）。
+    """
+    if x.shape[-2] % 2 != 0 or x.shape[-1] % 2 != 0:
+        x = F.interpolate(x, size=(x.shape[-2] // 2 * 2, x.shape[-1] // 2 * 2),
+                          mode='bilinear', align_corners=False)
+    c = x.shape[1]
+    k = torch.tensor([[0., 1., 0.], [1., -4., 1.], [0., 1., 0.]],
+                     device=x.device, dtype=x.dtype).view(1, 1, 3, 3)
+    m = F.conv2d(x, k.repeat(c, 1, 1, 1), padding=1, groups=c).abs()
+    m = _standardize(m)
+    d = F.avg_pool2d(m, 2)
+    ll, _ = haar_dwt_channels(x)
+    return ll, [d, d, d]
+
+
 def build_hf_image(x, log_domain=True, lf_weight=0.0):
     """输入 (B,1,H,W) 归一化原图，输出 (B,1,H,W) 的小波高频重建图。
 
     对数域做 1 级 Haar 分解，把近似子带 LL 置零后 IDWT 重建 —— 得到的是与原图
-    同分辨率、只含高频成分的「边缘图」。这是老师定的边缘图算子
-    (technical-design.md 频率注入位置一节)：Sobel/Laplacian 只作后续对照。
+    同分辨率、只含高频成分的「高频图」。
 
-    lf_weight = λ（GobletNet Eq.5：H = HL+LH+HH+λ·LL）：>0 时高频图掺回少量
-    低频，缓解纯高频图信息量过稀（论文 Table VI：λ∈[0,0.3] 最优）。
-    默认 0.0，与 edge_in 的纯高频行为逐位一致。
+    lf_weight = λ（H = HL+LH+HH+λ·LL）：>0 时高频图掺回少量
+    低频，缓解纯高频图信息量过稀。
+    默认 0.0，即纯高频。
 
     为什么不直接用细节能量图（sqrt(LH²+HL²+HH²)）：能量图丢了方向与符号，
     只剩「哪里有高频」，没有「高频往哪个方向走」，边缘朝向信息丢光。
@@ -78,20 +100,7 @@ def build_hf_image(x, log_domain=True, lf_weight=0.0):
         xl = x
 
     ll, details = haar_dwt(xl)
-    hf = haar_idwt(lf_weight * ll, details)   # λ=0 → LL 置零只剩高频；λ>0 → GobletNet 式回灌
+    hf = haar_idwt(lf_weight * ll, details)   # λ=0 → LL 置零只剩高频；λ>0 → 少量低频回灌
     if log_domain:
         hf = torch.expm1(hf)
     return _standardize(hf)
-
-
-def build_edge_map(x, op="wavelet", lf_weight=0.3):
-    """两个边缘算子统一入口，输出都是逐样本标准化的 (B,1,H,W)。
-
-    - wavelet     : 1 级 Haar，LL 置零后 IDWT 重建（项目现用口径，λ=0）
-    - wavelet_lam : 同上但掺回 λ·LL（GobletNet Eq.5，默认 λ=0.3）
-    """
-    if op == "wavelet":
-        return build_hf_image(x, log_domain=True, lf_weight=0.0)
-    if op == "wavelet_lam":
-        return build_hf_image(x, log_domain=True, lf_weight=lf_weight)
-    raise ValueError(f"unknown edge op: {op}")

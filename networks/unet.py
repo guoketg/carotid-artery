@@ -1,7 +1,7 @@
 # coding=utf-8
-"""纯卷积 U-Net 基线 + XNet/GobletNet 同族积木（忠实移植两篇论文的官方 block）。
+"""纯卷积 U-Net 基线 + 同族残差积木（忠实移植官方 block）。
 
-积木取自作者官方仓库（github.com/Yanfeng-Zhou/XNet、/GobletNet）：
+积木取自作者官方仓库（github.com/Yanfeng-Zhou/XNet）：
 
 - `down_conv`：3×3 stride2 + BN + ReLU（下采样）；
 - `up_conv`：双线性 ×2 + 3×3 + BN + ReLU（上采样）；
@@ -10,18 +10,18 @@
 - `BasicBlock`：ResNet 式 3×3+BN+ReLU ×2，残差相加后再 ReLU
   （注意官方写法是 `bn2(conv2) + identity` 再 relu，不是标准 pre-add BN）；
 - `DoubleBasicBlock`：两个 BasicBlock 串联，第一块可带 1×1+BN 降采样 shortcut。
-  XNet 官方两块都以 ReLU 结尾；GobletNet 官方第二块默认不带末端 ReLU
-  （`if_relu=False`），两个端口各自保持原样。
+  XNet 官方两块都以 ReLU 结尾；另一档官方实现第二块默认不带末端 ReLU
+  （`if_relu=False`），这里保持可配置原样。
 
-UNet 基线（本文件）：与两篇论文同构的 5 级 U-Net —— l1 224²/64 →
+UNet 基线（本文件）：与官方端口同构的 5 级 U-Net —— l1 224²/64 →
 l2 112²/128 → l3 56²/256 → l4 28²/512 → l5 14²/1024，解码对称，
 skip 为 concat 后接 DoubleBasicBlock（1×1+BN 降维），末端 1×1 卷积出
-num_classes 类 logits。作为 XNet/GobletNet 的容量对齐基线：两篇论文的
-网络都以这种 U-Net 为底座，只加频率分支与融合模块，所以基线也必须是
-这套积木的纯 U-Net，而不是项目原有的 TransUNet（容量不同没有可比性）。
+num_classes 类 logits。作为容量对齐基线：官方网络都以这种 U-Net 为底座，
+只加频率分支与融合模块，所以基线也必须是这套积木的纯 U-Net，而不是
+项目原有的 TransUNet（容量不同没有可比性）。
 
-基线不做 GobletNet 的 if_relu 消融变体（stem/DBB 末端 ReLU 全开），
-即教科书式 ResUNet；两篇论文端口在各自文件里保持官方 if_relu 原样。
+基线不做 if_relu 消融变体（stem/DBB 末端 ReLU 全开），即教科书式 ResUNet；
+官方端口在各自文件里保持官方 if_relu 原样。
 """
 import torch
 import torch.nn as nn
@@ -32,7 +32,6 @@ from networks.ddbe import DDBE
 from networks.fgr import EFF, FGR
 from networks.fgr import FGRCross, FGRCrossV3
 from networks.sdf import SDFHead
-from networks.wavelet import build_edge_map
 
 
 def conv1x1(in_planes, out_planes, stride=1):
@@ -122,7 +121,7 @@ class transition_conv(nn.Module):
 class BasicBlock(nn.Module):
     """官方 BasicBlock：conv3×3→BN→ReLU→conv3×3→BN，加 identity 后再 ReLU。
 
-    if_relu=False 时输出不带末端 ReLU（GobletNet 的 stem/l2-l4 DBB 用）。
+    if_relu=False 时输出不带末端 ReLU（官方端口的 stem/l2-l4 DBB 用）。
     """
 
     def __init__(self, inplanes, planes, stride=1, downsample=None, if_relu=True):
@@ -151,7 +150,7 @@ class DoubleBasicBlock(nn.Module):
     """两个 BasicBlock 串联；第一块可带 1×1+BN 降采样 shortcut。
 
     if_relu 控制第二块末端是否有 ReLU：XNet 官方恒为 True；
-    GobletNet 官方默认 False（编码 l2-l4 与解码各 DBB 都不带）。
+    另一档官方实现默认 False（编码 l2-l4 与解码各 DBB 都不带）。
     """
 
     def __init__(self, inplanes, planes, downsample=None, if_relu=True):
@@ -185,44 +184,12 @@ def init_kaiming(model):
             nn.init.constant_(m.bias, 0)
 
 
-class UNetDecoder(nn.Module):
-    """与主解码器逐层同构的独立解码器（边缘分支用）：14²/1024 瓶颈 + 四级 skip → 224²。
-
-    双解码器实验要求「共享编码器 + 两个对等解码器」：这里参数形状与主解码器完全
-    一致（约 +9M），主解码器保持原样不重构，避免改变历史 checkpoint 的 state_dict 键。
-    skips 按浅→深 (x1,x2,x3,x4) 传入。
-    """
-
-    def __init__(self, num_classes=2):
-        super(UNetDecoder, self).__init__()
-        l1c, l2c, l3c, l4c, l5c = 64, 128, 256, 512, 1024
-        self.d5_1 = up_conv(l5c, l4c)
-        self.d4_1 = DoubleBasicBlock(l4c * 2, l4c, make_downsample(l4c * 2, l4c))
-        self.d4_2 = up_conv(l4c, l3c)
-        self.d3_1 = DoubleBasicBlock(l3c * 2, l3c, make_downsample(l3c * 2, l3c))
-        self.d3_2 = up_conv(l3c, l2c)
-        self.d2_1 = DoubleBasicBlock(l2c * 2, l2c, make_downsample(l2c * 2, l2c))
-        self.d2_2 = up_conv(l2c, l1c)
-        self.d1_1 = DoubleBasicBlock(l1c * 2, l1c, make_downsample(l1c * 2, l1c))
-        self.d1_2 = nn.Conv2d(l1c, num_classes, kernel_size=1)
-
-    def forward(self, x5, skips, return_levels=False):
-        d4 = self.d4_1(torch.cat([self.d5_1(x5), skips[3]], dim=1))
-        d3 = self.d3_1(torch.cat([self.d4_2(d4), skips[2]], dim=1))
-        d2 = self.d2_1(torch.cat([self.d3_2(d3), skips[1]], dim=1))
-        d1 = self.d1_1(torch.cat([self.d2_2(d2), skips[0]], dim=1))
-        if return_levels:
-            # 双向门控臂逐级交错解码时复用（避免把四级 DBB 再跑一遍）
-            return self.d1_2(d1), (d4, d3, d2, d1)
-        return self.d1_2(d1)
-
-
 class UNet(nn.Module):
     """容量对齐的纯卷积 U-Net 基线（单输入单输出，输入 (B,1,224,224)）。
 
-    编码 l1(l1_1 stem)→l5 与 GobletNet 语义支完全同构；解码为标准两路
-    skip（up + encoder skip → DBB），与 GobletNet 的三路 skip 解码相比只
-    少了高频支那份 skip —— 这正是两篇论文声称的增量来源。
+    编码 l1(l1_1 stem)→l5 与官方语义支完全同构；解码为标准两路
+    skip（up + encoder skip → DBB），与三路 skip 解码相比只
+    少了高频支那份 skip —— 这正是相关论文声称的增量来源。
 
     asr=True 时接入 WeaveSeg (ICCV 2025) 的 ASR：把解码器每级的 up_conv
     换成 1×1 通道对齐 + ASR(F_high, skip)，其后的 cat + DBB 结构原样不动，
@@ -233,13 +200,13 @@ class UNet(nn.Module):
     asr=False（默认）时不新增任何模块，state_dict 与老 checkpoint 逐键一致。
     """
 
-    def __init__(self, in_channels=1, num_classes=2, edge_in=False, edge_op="wavelet",
+    def __init__(self, in_channels=1, num_classes=2,
                  ddbe_level=0, asr=False,
                  ddbe_hf_op="haar", ddbe_nolf=False, fgr=False, fgr_mode="whole", fgr_pos="dec",
-                 couple=False, fgr_cross=False, fgr_cross_diff=False, fgr_band="split",
+                 couple=False, fgr_cross=False, fgr_cross_diff=False, fgr_band="lapf",
                  fgr_v3=False, fgr_ctx="single", fgr_gate_m=True, fgr_residual=False,
-                 eff=False, eff_mode="whole", eff_lfdiff=False, edge_branch=False,
-                 edge_fuse="none", edge_gate="none", sdf="none", sdf_tau=12.0, ds=False,
+                 eff=False, eff_mode="whole", eff_lfdiff=False,
+                 sdf="none", sdf_tau=12.0, ds=False,
                  dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0, dec_wrmm_nolf=0):
         super(UNet, self).__init__()
         # couple：跨位置耦合——编码器四级 FGR 的逐通道谱门按分辨率投递到解码器
@@ -251,13 +218,9 @@ class UNet(nn.Module):
                              '（编码器 FGR 门 → 解码器同级 DDBE 频带支）')
         self.fgr_ddbe_couple = bool(couple)
         l1c, l2c, l3c, l4c, l5c = 64, 128, 256, 512, 1024
-        # edge_in：stem 多吃一张边缘图（与 TransUNet edge_in 同一算子、同一 λ=0 口径）
-        self.edge_in = edge_in
-        self.edge_op = edge_op
-        stem_in = in_channels + 1 if edge_in else in_channels
         # encoder：l1 stem（两层 3×3 + 残差块），l2-l4 各一个 DBB，l5 一个 BasicBlock
         self.l1_1 = nn.Sequential(
-            conv3x3(stem_in, l1c), conv3x3(l1c, l1c), BasicBlock(l1c, l1c))
+            conv3x3(in_channels, l1c), conv3x3(l1c, l1c), BasicBlock(l1c, l1c))
         self.l1_2 = down_conv(l1c, l2c)
         self.l2_1 = DoubleBasicBlock(l2c, l2c)
         self.l2_2 = down_conv(l2c, l3c)
@@ -288,9 +251,6 @@ class UNet(nn.Module):
         self.fgr_v3 = False
         self.fgr_pos = fgr_pos
         self.eff_modules = None
-        # 解码器 skip 汇合点的融合模块（ABF）：由 train.py 在权重初始化之后挂，
-        # 保证同 seed 的基础权重与基线逐位对齐
-        self.egf = None
         # ASR（WeaveSeg ICCV 2025）：把解码器前三级的上采样算子原地替换成
         # 1×1+BN+ReLU 通道对齐 → ASR(低分辨率特征, 同通道 skip)，模块名不变。
         self.asr_levels = ()
@@ -350,35 +310,6 @@ class UNet(nn.Module):
                 EFF(c, s, s, dc, mode=eff_mode, lf_diff=eff_lfdiff)
                 for c, dc, s in zip((l1c, l2c, l3c, l4c),
                                     (l2c, l3c, l4c, l5c), (224, 112, 56, 28))])
-        # 边缘监督分支（共享编码器 + 独立的对称边缘解码器）：最后创建，
-        # 保证同 seed 的基础权重与不挂载版本逐位对齐（RNG 对齐纪律）。
-        self.edge_dec = None
-        self.edge_gate = "none"
-        self.edge_proj = None
-        self.edge_heads = None
-        self.edge_gate_w = None
-        if edge_branch:
-            self.edge_dec = UNetDecoder(num_classes)
-            init_kaiming(self.edge_dec)  # 与主解码器同初始化口径
-            self.edge_gate = edge_gate
-        elif edge_gate != "none":
-            raise ValueError('edge_gate 需要 edge_branch=True（没有边缘支就没有可交互的解码器）')
-        if self.edge_gate == "bi":
-            # 双向逐级门控（ba-net/gscnn 式）：主解码每级特征零初始化投影进边缘支，
-            # 边缘支每级边界响应经 sigmoid 门控回主解码。全部零初始化（α=0、Π=0），
-            # 第 0 步与「只挂边缘支、两条解码器互不相通」的臂逐位等价。
-            # 必须在 init_kaiming 之后创建，保证同 seed 的基础权重与历史臂逐位一致。
-            chs = (l4c, l3c, l2c, l1c)   # 28²/512、56²/256、112²/128、224²/64
-            self.edge_proj = nn.ModuleList([nn.Conv2d(c, c, 1) for c in chs])
-            self.edge_heads = nn.ModuleList([nn.Conv2d(c, 1, 1) for c in chs])
-            for mod in list(self.edge_proj) + list(self.edge_heads):
-                nn.init.zeros_(mod.weight)
-                nn.init.zeros_(mod.bias)
-            self.edge_gate_w = nn.Parameter(torch.zeros(4))
-        # edge_fuse：把边缘概率以零初始化标量 γ 残差加到主解码器最浅层（224²）。
-        # γ=0 时与不注入逐位一致，是否采用边缘证据交给训练自己决定。
-        self.edge_fuse_scale = (nn.Parameter(torch.zeros(1))
-                                if edge_fuse == "add" and edge_branch else None)
         # 连续界面表示（--sdf，与 baseline 侧同语义）：距离场头挂在主解码器
         # 224²/64 上，最后创建以保证同 seed 的基础权重与不挂载版本逐位对齐。
         #   out = 分割输出改成带符号距离场（logits = ±sharp·sdf，零水平集给掩膜）
@@ -433,19 +364,6 @@ class UNet(nn.Module):
             return ups[level](feat, skip)
         return ups[level](feat)
 
-    def attach_edge_fusion(self, kind="abf", init_gamma=0.1):
-        """在四级 skip 汇合点挂 ABF（非对称频带融合）。
-
-        弱骨干版配置：speckle=True（斑点噪声衰减）+ large_kernel=True（depthwise 7×7
-        补感受野）。kind='abftied' 为参数完全匹配的对照（α_H = −α_L，退化单门控）。
-        """
-        from .edge_fusion import AsymBandFusion
-        chans = (512, 256, 128, 64)   # 28²/512、56²/256、112²/128、224²/64
-        self.egf = nn.ModuleList([
-            AsymBandFusion(c, speckle=True, large_kernel=True,
-                           tied=(kind == "abftied"), init_gamma=init_gamma)
-            for c in chans])
-
     def _enc_fgr(self, idx, x):
         """编码器主链上的 FGR 改写（idx 顺序 0=224²/64 … 3=28²/512）。
 
@@ -458,24 +376,12 @@ class UNet(nn.Module):
             return self.fgr_modules[idx](x, return_gate=True)
         return self.fgr_modules[idx](x), None
 
-    def _edge_level(self, level, prev, skip):
-        """双向门控臂的单级边缘解码：up_conv → cat(skip) → DBB（与 UNetDecoder 同构）。
-
-        level 与主解码一致：0=28²/512 … 3=224²/64；prev 为该级上一层的边缘特征
-        （level 0 时为编码器瓶颈 x5）。
-        """
-        ups = (self.edge_dec.d5_1, self.edge_dec.d4_2, self.edge_dec.d3_2, self.edge_dec.d2_2)
-        blocks = (self.edge_dec.d4_1, self.edge_dec.d3_1, self.edge_dec.d2_1, self.edge_dec.d1_1)
-        return blocks[level](torch.cat([ups[level](prev), skip], dim=1))
-
     def _decode(self, up, skip, fuse, level, band_gate=None):
         """单级解码：ABF → concat skip → DBB → DDBE → FGR（与 baseline 同序）。
 
         FGR 只在 fgr_pos='dec' 时挂在这里；enc/skip 位置在 forward 里各自应用。
         band_gate 非空时（couple 臂）作为编码器同级 FGR 的谱门送进该级 DDBE。
         """
-        if self.egf is not None:
-            skip = self.egf[level](skip, up)
         out = fuse(torch.cat([up, skip], dim=1))
         if self.ddbe_modules is not None:
             out = (self.ddbe_modules[level](out, band_gate=band_gate)
@@ -492,8 +398,6 @@ class UNet(nn.Module):
     def forward(self, x):
         if x.dim() == 3:
             x = x.unsqueeze(1)
-        if self.edge_in:
-            x = torch.cat([x, build_edge_map(x, self.edge_op)], dim=1)
         x1 = self.l1_1(x)                    # 224²/64
         x1, g1 = self._enc_fgr(0, x1)
         x2 = self.l2_1(self.l1_2(x1))        # 112²/128
@@ -515,10 +419,6 @@ class UNet(nn.Module):
         if self.fgr_pos == "skip" and self.fgr_modules is not None:
             # 只改写送进解码器的 skip 副本，编码器主干仍用原特征
             skips = tuple(m(s) for m, s in zip(self.fgr_modules, skips))
-        bi = (self.edge_dec is not None and self.edge_gate == "bi")
-        if self.edge_dec is not None and not bi:
-            # 边缘分支只吃共享编码器的瓶颈与原始 skip（浅→深）
-            edge = self.edge_dec(x5, (x1, x2, x3, x4))
         # 耦合臂：解码器第 level 级（28²→224²）吃编码器同级 FGR 的谱门，级号按
         # 分辨率配对（解码 level0=28²/512 ← FGR idx3=28²/512，其余同理）。
         gates = (g1, g2, g3, g4)
@@ -532,37 +432,15 @@ class UNet(nn.Module):
         d4 = self._decode(self._up(0, x5, skips[3]), skips[3], self.d4_1, 0, gates[3])
         if self.dec_wrmms is not None:
             d4 = self.dec_wrmms[0](d4)
-        if bi:
-            e4 = self._edge_level(0, x5, skips[3])
-            e4 = e4 + self.edge_proj[0](d4)
-            d4 = d4 * (1 + self.edge_gate_w[0] * torch.sigmoid(self.edge_heads[0](e4)))
         d3 = self._decode(self._up(1, d4, skips[2]), skips[2], self.d3_1, 1, gates[2])
         if self.dec_wrmms is not None:
             d3 = self.dec_wrmms[1](d3)
-        if bi:
-            e3 = self._edge_level(1, e4, skips[2])
-            e3 = e3 + self.edge_proj[1](d3)
-            d3 = d3 * (1 + self.edge_gate_w[1] * torch.sigmoid(self.edge_heads[1](e3)))
         d2 = self._decode(self._up(2, d3, skips[1]), skips[1], self.d2_1, 2, gates[1])
         if self.dec_wrmms is not None:
             d2 = self.dec_wrmms[2](d2)
-        if bi:
-            e2 = self._edge_level(2, e3, skips[1])
-            e2 = e2 + self.edge_proj[2](d2)
-            d2 = d2 * (1 + self.edge_gate_w[2] * torch.sigmoid(self.edge_heads[2](e2)))
         d1 = self._decode(self._up(3, d2, skips[0]), skips[0], self.d1_1, 3, gates[0])
         if self.dec_wrmms is not None:
             d1 = self.dec_wrmms[3](d1)
-        if bi:
-            e1 = self._edge_level(3, e2, skips[0])
-            e1 = e1 + self.edge_proj[3](d1)
-            d1 = d1 * (1 + self.edge_gate_w[3] * torch.sigmoid(self.edge_heads[3](e1)))
-            edge = self.edge_dec.d1_2(e1)
-        if self.edge_fuse_scale is not None:
-            # 边缘概率（第 1 类）按标量 γ 残差注入主路最浅层；γ=0 起步
-            e = torch.softmax(edge, dim=1)[:, 1:2]
-            e = F.interpolate(e, size=d1.shape[-2:], mode="bilinear", align_corners=False)
-            d1 = d1 + self.edge_fuse_scale * e
         # 深监督辅助头吃解码中间特征（112²/128、56²/256），与主输出同网格比例
         ds = None
         if self.ds_heads is not None:
@@ -575,10 +453,8 @@ class UNet(nn.Module):
             if self.sdf_mode == "out":
                 out = torch.cat([-self.sdf_sharp * sdf,
                                  self.sdf_sharp * sdf], dim=1)
-        if self.edge_dec is not None or sdf is not None or ds is not None:
+        if sdf is not None or ds is not None:
             res = {"out": out}
-            if self.edge_dec is not None:
-                res["edge"] = edge
             if sdf is not None:
                 res["sdf"] = sdf
             if ds is not None:
@@ -650,23 +526,20 @@ class PlainUNet(nn.Module):
     脚本换宿主后仍是单变量对照：
         编码器 l1..l4 输出 → FGR（fgr_pos=enc 时）
         解码器四级输出     → DDBE → FGR（fgr_pos=dec 时）→ dec_wrmm(+MLKM)
-    不支持的开关（asr/eff/edge_in/sdf/ds/edge_fuse/edge_gate）直接
-    抛错，避免静默跑成另一个模型；edge_branch 于 2026-11-24 补齐（对称边缘解码器）。
+    不支持的开关（asr/eff/sdf/ds）直接抛错，避免静默跑成另一个模型。
     """
 
     def __init__(self, in_channels=1, num_classes=2, base_channel=64,
                  ddbe_level=0, ddbe_hf_op="haar", ddbe_nolf=False,
                 fgr=False, fgr_mode="whole", fgr_pos="dec", couple=False,
-                 fgr_cross=False, fgr_cross_diff=False, fgr_band="split",
+                 fgr_cross=False, fgr_cross_diff=False, fgr_band="lapf",
                  fgr_v3=False, fgr_ctx="single", fgr_gate_m=True, fgr_residual=False,
                  dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0, dec_wrmm_nolf=0,
-                 asr=False, eff=False, edge_in=False, edge_branch=False,
-                 edge_fuse="none", edge_gate="none", sdf="none", ds=False,
+                 asr=False, eff=False, sdf="none", ds=False,
                  **_ignored):
         super().__init__()
-        unsupported = {"asr": asr, "eff": eff, "edge_in": edge_in,
-                       "sdf": sdf != "none", "ds": ds,
-                       "edge_fuse": edge_fuse != "none", "edge_gate": edge_gate != "none"}
+        unsupported = {"asr": asr, "eff": eff,
+                       "sdf": sdf != "none", "ds": ds}
         bad = [k for k, v in unsupported.items() if v]
         if bad:
             raise NotImplementedError(
@@ -748,23 +621,6 @@ class PlainUNet(nn.Module):
             self.dec_wrmms = nn.ModuleList(
                 [_blk(c) if i in levels else nn.Identity() for i, c in enumerate(dec_chs)])
 
-        # 边缘监督分支（2026-11-24）：与残差版同构——共享编码器 + 对称边缘解码器，
-        # 四级上采样块与主解码器逐层同尺寸同通道，末端 1×1 出 num_classes。
-        # 必须**最后**创建：否则随机数消耗顺序改变，同 seed 的基础权重不再与不挂载版本对齐。
-        self.edge_dec = None
-        self.edge_head = None
-        if edge_branch:
-            self.edge_dec = nn.ModuleList([
-                _PlainUp(c4, c3, c3),   # 14²/1024 → 28²/512
-                _PlainUp(c3, c2, c2),   # → 56²/256
-                _PlainUp(c2, c1, c1),   # → 112²/128
-                _PlainUp(c1, c0, c0),   # → 224²/64
-            ])
-            self.edge_head = nn.Conv2d(c0, num_classes, 1)
-
-    def attach_edge_fusion(self, kind="abf", init_gamma=0.1):
-        raise NotImplementedError('PlainUNet 不支持 --edge_fusion；请用 --unet_style res')
-
     def _enc_fgr(self, idx, x):
         if self.fgr_modules is None or self.fgr_pos != "enc":
             return x, None
@@ -819,15 +675,7 @@ class PlainUNet(nn.Module):
         if self.dec_wrmms is not None:
             d1 = self.dec_wrmms[3](d1)
         out = self.d1_2(d1)
-        if self.edge_dec is None:
-            return out
-        # 边缘支：共用同一套编码器特征逐级上采样，只做形状/通道对齐，
-        # 不套 DDBE/FGR/WRMM（边缘支保持"对等但干净"，避免第二个变量）
-        e = self.edge_dec[0](x5, skips[3])
-        e = self.edge_dec[1](e, skips[2])
-        e = self.edge_dec[2](e, skips[1])
-        e = self.edge_dec[3](e, skips[0])
-        return {"out": out, "edge": self.edge_head(e)}
+        return out
 
     def load_from(self, weights):
         return

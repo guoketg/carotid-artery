@@ -21,10 +21,8 @@ from torch.nn.modules.utils import _pair
 from scipy import ndimage
 from . import vit_seg_configs as configs
 from .vit_seg_modeling_resnet_skip import ResNetV2
-from .wavelet import build_hf_image, build_edge_map
-from .ddbe import DDBE
+from .ddbe import DDBE, CBAMResidual
 from .bdfr_v2 import DDBEv2
-from .hf_branch import HFBranch, FAM, HF_DET_CHANNELS
 from .sdf import SDFHead
 
 
@@ -364,7 +362,7 @@ class FullResEvidenceHead(nn.Module):
 
 
 class DecoderCup(nn.Module):
-    def __init__(self, config, ffusion=False, edge_fusion=False, edge_gate="spatial"):
+    def __init__(self, config, ffusion=False):
         super().__init__()
         self.config = config
         head_channels = 512
@@ -399,17 +397,14 @@ class DecoderCup(nn.Module):
                 for ic, sk in zip(in_channels, skip_channels)])
         else:
             self.ffs = None
-        # R-GEF（可靠性门控边缘融合）：挂在解码器每个有 skip 的融合点，
-        # 残差注入 skip' = skip + γ·(r ⊙ E)，γ 零初始化 → 起点与基线完全等价。
-        # 由 VisionTransformer 在全部基础权重初始化之后调用 attach_edge_fusion()，
-        # 保证同 seed 的基础权重与不挂的版本逐位对齐。
-        self.egf = None
         self._in_channels = in_channels
         self._skip_channels = skip_channels
         # DDBE 由 VisionTransformer 在全部基础权重初始化之后挂上（保证同 seed RNG 对齐）
         self.ddbe = None
         self.ddbe_idx = -1
         self.ddbe_all = None
+        # CBAM-only 对照臂（--cbam 1）：同挂载点、同残差形式，但无频带支
+        self.cbam_all = None
         # ACAM 已于 2026-11-20 移除，skip 融合固定走 concat
         # FDS（Syn-Net Eq.13）：非空时 forward 额外返回三级辅助 logits
         self.fds = None
@@ -428,42 +423,6 @@ class DecoderCup(nn.Module):
         # 解码器 WRMM（--dec_wrmm）：由 VisionTransformer 在全部基础权重初始化之后挂
         # （同 fgr_all / fem_dec），保证同 seed 的基础权重与不挂载版本逐位对齐
         self.dec_wrmm_all = None
-
-    def attach_edge_fusion(self, gate_mode="spatial", init_gamma=0.0, kind="rel", depth=1):
-        """在全部基础权重初始化之后挂边缘融合模块（保证同 seed 的基础权重逐位对齐）。
-
-        init_gamma：注入强度 γ 的初值。0 时起点与基线逐位等价，但实测 200ep 后
-        γ 仍停在 ±0.005（模块等于没打开），因此修正版用 0.1 让模块从头就参与优化。
-        kind：rel = R-GEF 单支拉普拉斯；mref = MREF 多支（多尺度拉普拉斯 + Sobel
-              + 斑点噪声图 + 双头门控）；fem = FDFUNet 的 FEM（MFDF + ASCA）。
-        depth：仅 mref 生效——每个 skip 汇合点上串联的 MREF 块数（4 = 级联 4 块）。
-        """
-        if kind == "fem":
-            from .edge_fusion import FEMFusion as _Mod
-            base = int(self.config.patches.grid[0])   # 14（224 输入 / patch 16）
-            self.egf = nn.ModuleList([
-                _Mod(sk, base * 2 ** (i + 1), base * 2 ** (i + 1), init_gamma=init_gamma)
-                if sk > 0 else None
-                for i, sk in enumerate(self._skip_channels)])
-            return
-        if kind in ("abf", "abftied"):
-            from .edge_fusion import AsymBandFusion as _Mod
-            self.egf = nn.ModuleList([
-                _Mod(sk, x_channels=ic, tied=(kind == "abftied"), init_gamma=init_gamma)
-                if sk > 0 else None
-                for ic, sk in zip(self._in_channels, self._skip_channels)])
-            return
-        if kind == "mref":
-            from .edge_fusion import CascadeEdgeFusion as _Mod
-            self.egf = nn.ModuleList([
-                _Mod(sk, x_channels=ic, depth=depth, init_gamma=init_gamma) if sk > 0 else None
-                for ic, sk in zip(self._in_channels, self._skip_channels)])
-            return
-        from .edge_fusion import ReliabilityGatedEdgeFusion
-        self.egf = nn.ModuleList([
-            ReliabilityGatedEdgeFusion(sk, x_channels=ic, gate_mode=gate_mode,
-                                       init_gamma=init_gamma) if sk > 0 else None
-            for ic, sk in zip(self._in_channels, self._skip_channels)])
 
     def forward(self, hidden_states, features=None):
         B, n_patch, hidden = hidden_states.size()  # reshape from (B, n_patch, hidden) to (B, h, w, hidden)
@@ -492,9 +451,6 @@ class DecoderCup(nn.Module):
                 skip = features[i] if (i < self.config.n_skip) else None
             else:
                 skip = None
-            if skip is not None and self.egf is not None and self.egf[i] is not None:
-                # R-GEF：边缘按逐像素可靠性残差注入 skip
-                skip = self.egf[i](skip, x)
             if skip is not None and self.ffs is not None and self.ffs[i] is not None:
                 # FreqFusion 自己完成上采样 + 融合，输出通道 = 原 up+cat 的通道
                 x = self.ffs[i](x, skip)
@@ -505,6 +461,8 @@ class DecoderCup(nn.Module):
                 x = self.ddbe(x)
             if self.ddbe_all is not None:
                 x = self.ddbe_all[i](x)
+            if self.cbam_all is not None:
+                x = self.cbam_all[i](x)
             if self.fem_dec is not None:
                 x = self.fem_dec[i](x)
             if self.fgr_all is not None:
@@ -560,6 +518,7 @@ class DecoderCupBDFR(nn.Module):
         skip_channels = list(config.skip_channels)  # 拷贝，避免原地改 config
         for i in range(4 - self.n_skip):
             skip_channels[3 - i] = 0
+        self._in_channels = list(in_channels)
         self.ups = nn.ModuleList([nn.UpsamplingBilinear2d(scale_factor=2) for _ in in_channels])
         self.conv1 = nn.ModuleList([
             Conv2dReLU(ic + sk, oc, 3, padding=1, use_batchnorm=True)
@@ -569,6 +528,8 @@ class DecoderCupBDFR(nn.Module):
         if use_ddbe:
             self.ddbe = nn.ModuleList(
                 [DDBEv2(c, wave_op=wave_op, nolf=nolf) for c in in_channels])
+        # CBAM 归因对照由 VisionTransformer 在全部基础权重之后挂（RNG 对齐）
+        self.cbam = None
         self.fds = None  # BDFR 版不接 FDS
 
     def forward(self, hidden_states, features=None):
@@ -579,6 +540,8 @@ class DecoderCupBDFR(nn.Module):
         for i, (up, c1, c2) in enumerate(zip(self.ups, self.conv1, self.conv2)):
             if self.use_ddbe:
                 x = self.ddbe[i](x)
+            if self.cbam is not None:
+                x = self.cbam[i](x)
             x = up(x)
             skip = features[i] if (features is not None and i < self.n_skip) else None
             if skip is not None:
@@ -606,27 +569,21 @@ class FDSHeads(nn.Module):
 
 class VisionTransformer(nn.Module):
     def __init__(self, config, img_size=224, num_classes=21843, zero_head=False, vis=False,
-                 edge_in=False, edge_op="wavelet", ddbe_level=0,
-                 ddbe_hf_op="haar", ddbe_nolf=0, hf_branch=False, hf_lambda=0.3,
+                 ddbe_level=0,
+                 ddbe_hf_op="haar", ddbe_nolf=0,
                  bdfr_v2=False, bdfr_ddbe=True, bdfr_wave_op="haar", bdfr_nolf=0,
-                 ffusion=False, edge_fusion=False, edge_gate="spatial", edge_gamma=0.0,
-                 edge_kind="rel", edge_depth=1, r50_fdf="none", fgr=False, fgr_mode="whole",
-                 fgr_pos="dec", fgr_cross=False, fgr_cross_diff=False, fgr_band="split",
+                 ffusion=False, r50_fdf="none", fgr=False, fgr_mode="whole",
+                 fgr_pos="dec", fgr_cross=False, fgr_cross_diff=False, fgr_band="lapf",
                  fgr_v3=False, fgr_ctx="single", fgr_gate_m=True, fgr_residual=False,
                  brp=False, brp_levels="1,2", brp_gate=False, brp_control=False,
-                 fd_mfea=False, fd_fgbr=False, head_hr=False, edge_branch=False,
-                 edge_fuse="none", sdf="none", sdf_tau=12.0, ds=False,
+                 fd_mfea=False, fd_fgbr=False, cbam=0, head_hr=False,
+                 sdf="none", sdf_tau=12.0, ds=False,
                  dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0, dec_wrmm_nolf=0):
         super(VisionTransformer, self).__init__()
         self.num_classes = num_classes
         self.zero_head = zero_head
         self.classifier = config.classifier
-        # edge_in：stem 吃 4 通道（原图 3 + 边缘图 1），边缘特征融合的输入级版本
-        # edge_op：边缘图算子，wavelet（默认，λ=0，与旧行为逐位一致）/ sobel / laplacian 等
-        self.edge_in = edge_in
-        self.edge_op = edge_op
-        self.transformer = Transformer(config, img_size, vis,
-                                       in_channels=4 if edge_in else 3)
+        self.transformer = Transformer(config, img_size, vis, in_channels=3)
         # bdfr_v2：BDFR-Net 忠实解码器（DDBE×4，skip 融合固定 concat）
         self.bdfr_v2 = bdfr_v2
         if bdfr_v2:
@@ -650,29 +607,6 @@ class VisionTransformer(nn.Module):
             self.decoder.ddbe = DDBE(config.decoder_channels[ddbe_level - 1],
                                      hf_op=ddbe_hf_op, nolf=bool(ddbe_nolf))
             self.decoder.ddbe_idx = ddbe_level - 1
-        # hf_branch = GobletNet 式：轻量 HF 特征支 + FAM 与 skip 逐级互标定（批次 2）。
-        # 高频图 H = HL+LH+HH+λ·LL 在 forward 内现算（λ 固定超参，不进 state_dict）。
-        # 同样必须等全部基础权重建完再创建（RNG 对齐纪律），恒等起步见 hf_branch.py。
-        self.hf_lambda = hf_lambda
-        if hf_branch:
-            sem_ch = list(config.skip_channels[:config.n_skip])  # [512, 256, 64] 深→浅
-            det_ch = HF_DET_CHANNELS                              # [32, 64, 128] 浅→深
-            self.hf_net = HFBranch()
-            self.hf_fams = nn.ModuleList([
-                FAM(sem_ch=sem_ch[2], det_ch=det_ch[0]),   # 112²
-                FAM(sem_ch=sem_ch[1], det_ch=det_ch[1]),   # 56²
-                FAM(sem_ch=sem_ch[0], det_ch=det_ch[2]),   # 28²
-            ])
-            # 最小移植官方 decoder 的 cat(x2_fa)：1×1 det→sem 零初始化加进 skip
-            self.hf_inject = nn.ModuleList([
-                nn.Conv2d(det_ch[0], sem_ch[2], 1, bias=False),   # 32→64 @112
-                nn.Conv2d(det_ch[1], sem_ch[1], 1, bias=False),   # 64→256 @56
-                nn.Conv2d(det_ch[2], sem_ch[0], 1, bias=False),   # 128→512 @28
-            ])
-            for inj in self.hf_inject:
-                nn.init.zeros_(inj.weight)
-        else:
-            self.hf_net = None
         # --r50_fdf（2026-11-09 规划）：FDFUNet 三模块渐进挂 R50 编码器四级（A1/A2/A3）。
         # 全部「外加不替换」：DRDAC 经残差钩子零初始化恒等起步（TF32 下 pass-through
         # conv 不精确，必须走 x + branch），FEM 保持论文口径 inline 不包 γ。
@@ -779,30 +713,20 @@ class VisionTransformer(nn.Module):
             if fd_fgbr:
                 self.decoder.fd_fgbr = nn.ModuleList(
                     [FGBR(c) for c in config['decoder_channels']])
-        if edge_fusion:
-            # 最后再挂 R-GEF：消耗 RNG 在所有基础权重之后，同 seed 与基线逐位对齐
-            self.decoder.attach_edge_fusion(edge_gate, init_gamma=edge_gamma, kind=edge_kind,
-                                            depth=edge_depth)
+        if int(cbam) == 1:
+            # CBAM-only 对照（--cbam 1，标准 DecoderCup）：DDBE 去掉 HF/LF/CTX 三支，
+            # 只留 1×1（零初始化）+ CBAM 的残差，同挂载点、同恒等起步。
+            self.decoder.cbam_all = nn.ModuleList(
+                [CBAMResidual(c) for c in config['decoder_channels']])
+        elif int(cbam) == 2 and bdfr_v2:
+            # 与 lapf DDBE 同解码器、同级同位（上采样之前的 in_channels）
+            self.decoder.cbam = nn.ModuleList(
+                [CBAMResidual(c) for c in self.decoder._in_channels])
         self.hr_head = None
         if head_hr:
             # 最后创建：RNG 消耗在全部基础权重之后，同 seed 与基线逐位对齐
             self.hr_head = FullResEvidenceHead(config['decoder_channels'][-1],
                                                config['n_classes'])
-        # 边缘监督分支（共享编码器 + 独立的对称边缘解码器：第二个 DecoderCup +
-        # 2 类分割头）+ 最后创建，保证同 seed 的基础权重与不挂载版本逐位对齐。
-        self.edge_dec = None
-        self.edge_head = None
-        if edge_branch:
-            edge_cfg = copy.deepcopy(config)
-            edge_cfg['n_classes'] = 2
-            self.edge_dec = DecoderCup(edge_cfg)
-            self.edge_head = SegmentationHead(
-                in_channels=edge_cfg['decoder_channels'][-1],
-                out_channels=2, kernel_size=3)
-        # edge_fuse：把边缘概率以零初始化标量 γ 残差加到主解码器输出特征上。
-        # γ=0 时与不注入逐位一致，是否采用边缘证据交给训练自己决定。
-        self.edge_fuse_scale = (nn.Parameter(torch.zeros(1))
-                                if edge_fuse == "add" and edge_branch else None)
         # 连续界面表示：SDF 头挂在主解码器输出（224²）上。最后创建，保证同 seed 下
         # 基础权重与不挂载版本逐位对齐。
         #   sdf='out'：分割输出改成距离场，掩膜由零水平集给出（logits = ±sharp·sdf）
@@ -846,46 +770,15 @@ class VisionTransformer(nn.Module):
                 for i, c in enumerate(config['decoder_channels'])])
 
     def forward(self, x):
-        x_in = x  # HF 支要从 repeat 之前的 1 通道原图派生高频图
+        x_in = x
         if x.size()[1] == 1:
-            if self.edge_in:
-                # 第 4 通道：边缘图（默认 wavelet 高频重建，LL 置零），与原图同分辨率
-                x = torch.cat([x.repeat(1, 3, 1, 1),
-                               build_edge_map(x, self.edge_op)], dim=1)
-            else:
-                x = x.repeat(1,3,1,1)
+            x = x.repeat(1, 3, 1, 1)
         x, attn_weights, features = self.transformer(x)  # (B, n_patch, hidden)
-        if self.hf_net is not None:
-            # GobletNet 式逐级融合，浅→深：det 被 FAM 重标定后继续下采样（贴官方
-            # 「FA 后特征继续进下一层」），fa 顺序 [(112²), (56²), (28²)]
-            hf_img = build_hf_image(x_in[:, :1], lf_weight=self.hf_lambda)
-            det = self.hf_net.stem(hf_img)                       # 32@112
-            fa = []
-            for i in range(3):
-                sem, det = self.hf_fams[i](features[2 - i], det)
-                fa.append((sem, det))
-                if i < 2:
-                    det = self.hf_net.downs[i](det)
-            # skip = x1_fa + inject(x2_fa)（inject 零初始化，恒等起步）
-            features = [fa[2][0] + self.hf_inject[2](fa[2][1]),   # 512@28
-                        fa[1][0] + self.hf_inject[1](fa[1][1]),   # 256@56
-                        fa[0][0] + self.hf_inject[0](fa[0][1])]   # 64@112
-        x_enc = x  # 编码器输出 (B, n_patch, hidden)，供边缘分支复用
-        edge = None
-        if self.edge_dec is not None:
-            # 边缘分支与主分割共享同一份编码特征（瓶颈 + R50 三级 skip），
-            # 但走独立的第二个解码器，输出 2 类边缘 logits（背景 / 边缘带）
-            edge = self.edge_head(self.edge_dec(x_enc, features))
         x = self.decoder(x, features)
         ds_aux = None
         if isinstance(x, tuple):
             # FDS / 多尺度深监督：解码器额外返回辅助 logits 列表 [(logits, w), ...]
             x, ds_aux = x
-        if self.edge_fuse_scale is not None:
-            # 边缘概率（第 1 类）按标量 γ 残差注入主路解码特征；γ=0 起步
-            e = torch.softmax(edge, dim=1)[:, 1:2]
-            e = F.interpolate(e, size=x.shape[-2:], mode="bilinear", align_corners=False)
-            x = x + self.edge_fuse_scale * e
         logits = self.segmentation_head(x)
         if self.hr_head is not None:
             # 224² 级补原图全分辨率证据（I/5×5 均值/21×21 均值/9×9 局部标准差）
@@ -898,10 +791,8 @@ class VisionTransformer(nn.Module):
                 # 事件位置是连续的，不存在 argmax 的整像素量化。
                 logits = torch.cat([-self.sdf_sharp * sdf,
                                     self.sdf_sharp * sdf], dim=1)
-        if edge is not None or sdf is not None or ds_aux is not None:
+        if sdf is not None or ds_aux is not None:
             out = {"out": logits}
-            if edge is not None:
-                out["edge"] = edge
             if sdf is not None:
                 out["sdf"] = sdf
             if ds_aux is not None:
@@ -948,7 +839,7 @@ class VisionTransformer(nn.Module):
                     unit.load_from(weights, n_block=uname)
 
             if self.transformer.embeddings.hybrid:
-                # stem 首层：预训练是 3 通道，edge_in 时是 4 通道 → 新增通道零填充
+                # stem 首层：预训练是 3 通道，若 stem 输入通道更多则新增通道零填充
                 conv_w = np2th(res_weight["conv_root/kernel"], conv=True)
                 tgt = self.transformer.embeddings.hybrid_model.root.conv.weight
                 if conv_w.shape[1] != tgt.shape[1]:

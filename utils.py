@@ -514,53 +514,6 @@ class DiceLoss(nn.Module):
         return loss / self.n_classes
 
 
-def edge_distance_map(gt_edge):
-    """GT 边缘(0/1, B×H×W) → 每个像素到最近边缘像素的欧氏距离（像素单位）。
-
-    GT 是常数，不需要可微；224² 的 EDT 单样本约 1 ms，batch 内串行在 CPU 上算。
-    与 `_signed_distance` 同一条 scipy 路径，只是这里只取"到曲线"的距离、不取符号。
-    """
-    import numpy as np
-    from scipy import ndimage as ndi
-
-    out = []
-    for g in gt_edge.detach().cpu().numpy() > 0.5:
-        # distance_transform_edt 对非零元素返回"到最近零"的距离，传 ~g 即得"到最近边缘"
-        out.append(ndi.distance_transform_edt(~g).astype(np.float32)
-                   if g.any() else np.zeros(g.shape, np.float32))
-    return torch.from_numpy(np.stack(out)).to(gt_edge.device).float()
-
-
-def edge_distance_weighted_ce(logits, gt_edge, sigma=2.0, alpha=3.0, eps=1e-6):
-    """距离加权 CE：GT 曲线邻域抬权、远处保持基准权重，仍是硬标签。
-
-    w(x) = 1 + alpha·exp(−d²/2σ²)，按 Σw 归一到加权均值：
-    与"只按 w 归一"的写法相比，量级仍与普通 CE 同阶（不会把 N/Σw≈7 的放大因子带进
-    总损失），实现上等价于"把容量向边界邻域倾斜"的加权 CE（CEL-Unet 2022 同取向）。
-
-    注意不要用软标签（y=exp(−d²/2σ²)）当目标：那要求模型输出 0.88/0.61 这类模糊
-    概率，熵下界会与硬标签 Dice 直接冲突，边缘会糊。
-    """
-    ce = F.cross_entropy(logits, gt_edge.long(), reduction='none')
-    d = edge_distance_map(gt_edge)
-    w = 1.0 + alpha * torch.exp(-0.5 * (d / sigma) ** 2)
-    has = (gt_edge.reshape(gt_edge.shape[0], -1) > 0.5).any(dim=1).float().view(-1, 1, 1)
-    return (ce * w * has).sum() / ((w * has).sum() + eps)
-
-
-def edge_distance_penalty(logits, gt_edge, sigma=2.0, eps=1e-6):
-    """距离感知的假边缘项：预测的边缘质量离 GT 曲线越远罚越重，贴线不罚。
-
-    w(x) = 1 − exp(−d²/2σ²)：d=0 处 0，d≫σ 处 →1；
-    按预测质量 sum(p) 归一到 [0,1]，不随前景面积漂移，也不奖励"全零"（分母同步缩小）。
-    """
-    prob = torch.softmax(logits, dim=1)[:, 1]
-    d = edge_distance_map(gt_edge)
-    w = 1.0 - torch.exp(-0.5 * (d / sigma) ** 2)
-    has = (gt_edge.reshape(gt_edge.shape[0], -1) > 0.5).any(dim=1).float().view(-1, 1, 1)
-    return (prob * w * has).sum() / (prob.sum() + eps)
-
-
 def calculate_metric_percase(pred, gt):
     pred[pred > 0] = 1
     gt[gt > 0] = 1

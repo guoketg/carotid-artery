@@ -22,14 +22,11 @@ y = x + Fuse1x1( σ(Linear(DCT描述子([x, hf, lf]))) ⊙ [hf, lf] )
 
 ## 1. 输入是怎么处理的
 
-输入不是图像，是本级解码特征 `x (B, C, H, W)`。模块内把 `x` 拆成两条频带支，有**两档算子**（2026-12-01 起并存，`--fgr_band` 切换）：
+输入不是图像，是本级解码特征 `x (B, C, H, W)`。模块内部只用一个算子把 `x` 变成高频支：
 
-| 档 | 高频 hf | 低频 lf | 代码 |
-|---|---|---|---|
-| `split`（历史默认） | 4 邻域 Laplacian 取幅值 → 逐样本 z-score → 2×2 均值池化到半分辨率 → 双线性插值回 H×W | Haar 低通 LL，上采样回 H×W | [wavelet.py#L295-L317](file:///e:/mkl/code/python_code/carotid-artery/networks/wavelet.py#L295-L317) |
-| `lapf`（新口径，在测） | 同一套 Laplacian 幅值 + z-score，但**全分辨率直通**，不池化、不返回 LL | 无（门控与改写都只作用于 hf） | [wavelet.py#L280-L292](file:///e:/mkl/code/python_code/carotid-artery/networks/wavelet.py#L280-L292) |
+`hf = zscore(|∇²x|)`，4 邻域 Laplacian 逐通道取幅值，再逐样本 z-score，**全分辨率直通**。算子已独立到 [lap.py](file:///e:/mkl/code/python_code/carotid-artery/networks/lap.py)：不拆子带、不返回 LL、不池化回填、不与小波接口对齐。FGR 没有低频支，门控与 1×1 改写都只作用于 `hf`（[fgr.py](file:///e:/mkl/code/python_code/carotid-artery/networks/fgr.py)）。
 
-`split` 档有一个容易写错的事实：`laplacian_split_channels` 返回的三个细节槽位是**同一幅幅值图复制三份**（`return ll, [d, d, d]`），前向 `d0+d1+d2` 等于 3×d，并不存在 Haar 的 |LH|+|HL|+|HH| 三个方向子带。这是当初为了和 4 子带小波接口对齐才凑的位数，不是为了方向信息。
+历史上的 `split` 档（把 lap 幅值池化到半分辨率、复制成三个细节槽位、再配一条 Haar LL 返回，接口对齐 4 子带小波）已按用户要求**删除**：`--fgr_band` 只剩 `lapf`，传其它值直接报错。
 
 **消歧**：这里的 hf/lf 是模块对**特征图**做的频带拆解，零参数、无第三方小波库；与输入侧老师定的「边缘图 / 小波高频图」不是一回事——后者是对**原始图像**做对数域 1 级 Haar、LL 置零、IDWT 重建、expm1 回原域（见 [wavelet-input-routes.md](wavelet-input-routes.md)）。
 
@@ -40,9 +37,9 @@ y = x + Fuse1x1( σ(Linear(DCT描述子([x, hf, lf]))) ⊙ [hf, lf] )
 | 步骤 | 运算 | 输出形状 | 作用 |
 |---|---|---|---|
 | 拆带 | `laplacian_split_channels(x)` 或 `laplacian_full_channels(x)` | hf、lf 各 (B,C,H,W) | 供给频带内容，零参数 |
-| 谱描述子 | `z_c = ⟨cat[x,hf,lf]_c, base_c⟩` | z (B,3C)；lapf 档 (B,2C) | 每通道压成一个「频谱指纹」标量 |
-| 门 | `w = σ(Linear(...))` | w (B,2C,1,1)；lapf 档 (B,C,1,1) | 逐通道标量开关，不看空间位置 |
-| 改写 | `Fuse = Conv1x1(2C→C)`；lapf 档 C→C | (B,C,H,W) | 把门控后的频带支混回 C 通道 |
+| 谱描述子 | `z_c = ⟨cat[x,hf]_c, base_c⟩` | z (B,2C) | 每通道压成一个「频谱指纹」标量 |
+| 门 | `w = σ(Linear(2C→C))` | w (B,C,1,1) | 逐通道标量开关，不看空间位置 |
+| 改写 | `Fuse = Conv1x1(C→C)` | (B,C,H,W) | 把门控后的高频支混回 C 通道 |
 | 残差 | `y = x + Fuse(...)` | (B,C,H,W) | 同形输出，恒等起步 |
 
 代码：[FGR.forward#L396-L421](file:///e:/mkl/code/python_code/carotid-artery/networks/fgr.py#L396-L421)；lapf 分支 [L397-L405](file:///e:/mkl/code/python_code/carotid-artery/networks/fgr.py#L397-L405)。
@@ -53,7 +50,7 @@ y = x + Fuse1x1( σ(Linear(DCT描述子([x, hf, lf]))) ⊙ [hf, lf] )
 - **融合轴向**：**通道轴 + 逐位置改写**，不是空间轴注意力。1×1 卷积在每个像素位置内部混合通道；门 w 是逐通道标量，对整张特征图广播，完全不看邻域关系。三条信息的路：原图信息在 x 主干**原样通过**；高频/低频内容走频带支，被门调幅后改写回主干。
 - **算子公式**：`z_c = ⟨cat[x,hf,lf]_c, base_c⟩`（FcaNet ICCV 2021 的固定多谱基，4×4 频率网格 16 个基循环分给各通道，`register_buffer(persistent=False)`，零参数不进 state_dict，[fgr.py#L37-L54](file:///e:/mkl/code/python_code/carotid-artery/networks/fgr.py#L37-L54)）；`w = σ(Linear(z))`；`y = x + Fuse1x1(w ⊙ [hf, lf])`，门只乘频带支，不乘主干。
 - **初始化与残差**：`gate.weight=0`、`gate.bias=2.0` → 初始 w=σ(2)≈0.88 接近全开（故意非零）；`fuse` 权重与偏置全零 → 第 0 步输出逐位等于 x（恒等起步）。纪律是「一条链上只能有一个零」：唯一零点是 fuse。梯度走两条路——fuse 自身直连，gate 经 fuse 传导；若 gate 也零初始化，`w⊙fuse` 两个零相乘会让模块永久关闭。
-- **参数增量**：`split` 档每级 gate 3C×2C + fuse 2C×C = 8C²+3C，UNet 四级 **+2.79M**（a0 的 Plain U-Net 28.95M→31.74M；旧 `--unet_style res` 版为 60.30M→63.09M）；R50 解码器通道小（256/128/64/16），四级 **+0.69M**（20.22M→20.91M）。`lapf` 档每级 2C²+C + C²+C = 3C²+2C，UNet 四级 **+1.05M**、R50 **+0.26M**，比 split 少 1.74M。
+- **参数增量**：每级 gate 2C→C + fuse C→C = 3C²+2C。UNet 四级 **+1.05M**（a0 的 Plain U-Net 28.95M→30.00M）；R50 解码器通道 256/128/64/16，四级 **+0.26M**（20.22M→20.48M）。历史上 `split` 档的 8C²+3C（+2.79M / +0.69M）随实现一并删除。
 - **对照档位**：
   - vs DDBE（文献 BDFR-Net 模块，同挂解码器四级、同为改写式）：DDBE 是重机器（SE/CBAM/转置卷积三支拼接），FGR 是轻门控。R50 上 FGR 与 DDBE 同级。
   - vs ddbectl/plain：把 DDBE 三支换成普通特征增益≈噪声，FGR 反向检验「只有频带内容+轻门控」仍正——两对照夹逼出「增益来自频率内容本身，不是拼接结构」。
@@ -99,12 +96,12 @@ R50+DC 的 Cross 行全部取 11-30 接线修复后的重跑目录；11-28 那�
 - **TransUNet 上 Cross 不成立**：SPARC 掉 0.99 点、ZHONGNAN 涨 0.36 点，方向相反，单 seed，不足以作结论。
 - 噪声带约 ±0.3 Dice，任何小于这个量级的差值都不应当作增益。
 
-**lapf 档（2026-12-01）**：已在 `split` 之外新增实现与 `--fgr_band` 开关，对照臂清单 `scripts/manifests/fgrlf_probe_20261201.csv`（8 臂：R50/U-Net × 两库 × {FGR lapf, FGR-Cross raw lapf}），**读数尚未落盘，此处不写数字**。淘汰规则：lapf 与 split 等价（|ΔDice|<0.5 且 |ΔHD|<0.1）则删 split、只留 lapf 为默认。
+**lapf 已是唯一实现（2026-12-01）**：lap 算子独立到 `networks/lap.py`，原来的 `split`（lap 对齐小波）按用户要求删除，`--fgr_band` 只剩 `lapf`，历史 split 权重不再兼容。8 臂 lapf 对照清单 `scripts/manifests/fgrlf_probe_20261201.csv`（R50/U-Net × 两库 × {FGR lapf, FGR-Cross raw lapf}）用于确认读数，**尚未全部落盘，此处不写数字**。
 
 ## 4. 代码实现在哪里
 
 - 模块本体：[fgr.py](file:///e:/mkl/code/python_code/carotid-artery/networks/fgr.py)——DCT 基 [L37-L54](file:///e:/mkl/code/python_code/carotid-artery/networks/fgr.py#L37-L54)、EFF [L57-L124](file:///e:/mkl/code/python_code/carotid-artery/networks/fgr.py#L57-L124)、FGRCross [L127-L246](file:///e:/mkl/code/python_code/carotid-artery/networks/fgr.py#L127-L246)、FGRCrossV3 [L249-L343](file:///e:/mkl/code/python_code/carotid-artery/networks/fgr.py#L249-L343)、FGR [L346-L422](file:///e:/mkl/code/python_code/carotid-artery/networks/fgr.py#L346-L422)。
-- 频带算子：[wavelet.py `laplacian_full_channels` L280-L292](file:///e:/mkl/code/python_code/carotid-artery/networks/wavelet.py#L280-L292)、[`laplacian_split_channels` L295-L317](file:///e:/mkl/code/python_code/carotid-artery/networks/wavelet.py#L295-L317)。
+- 频带算子：[lap.py](file:///e:/mkl/code/python_code/carotid-artery/networks/lap.py)（`laplacian_mag` [L11-L16](file:///e:/mkl/code/python_code/carotid-artery/networks/lap.py#L11-L16)、`laplacian_full_channels` [L19-L24](file:///e:/mkl/code/python_code/carotid-artery/networks/lap.py#L19-L24)），纯 4 邻域幅值 + z-score，不拆带、不配 LL。Haar 算子只留在 [wavelet.py](file:///e:/mkl/code/python_code/carotid-artery/networks/wavelet.py)。
 - UNet 挂载：[unet.py#L307-L347](file:///e:/mkl/code/python_code/carotid-artery/networks/unet.py#L307-L347)（`init_kaiming` 之后创建，同 seed 基础权重与不挂载版逐位一致）；解码串联 [_decode L473-L492](file:///e:/mkl/code/python_code/carotid-artery/networks/unet.py#L473-L492)。
 - R50/TransUNet 挂载：[vit_seg_modeling.py#L706-L762](file:///e:/mkl/code/python_code/carotid-artery/networks/vit_seg_modeling.py#L706-L762)；前向 [L490-L517](file:///e:/mkl/code/python_code/carotid-artery/networks/vit_seg_modeling.py#L490-L517)。
 - 开关与互斥校验：[train.py#L428-L463](file:///e:/mkl/code/python_code/carotid-artery/train.py#L428-L463)、[L689-L721](file:///e:/mkl/code/python_code/carotid-artery/train.py#L689-L721)。
@@ -119,7 +116,7 @@ R50+DC 的 Cross 行全部取 11-30 接线修复后的重跑目录；11-28 那�
 | 弱骨干 U-Net 上 FGR 双指标过线、3 seed 稳定（+0.98~1.16 Dice） | R50 强骨干上基础 FGR 有效（+0.03 Dice，噪声带内） |
 | R50 Zhongnan 上 FGR-Cross 的 Dice 过线（3 seed +0.54） | R50 上 Cross 的 HD 也过线（只降 0.040）；SPARC 两项都只到一半 |
 | v3 在 ZHONGNAN 兑现（92.287 替代档），SPARC 三项全退 | v3 是通用改法——两库方向相反 |
-| lapf 档已实现并有冒烟，等 8 臂读数 | lapf 比 split 更好或等价——还没跑，不许预判 |
+| lapf 是唯一实现，split 实现已删除 | 历史 split 权重还能直接复现（已不兼容） |
 
 已知局限：R50 上强骨干特征饱和，频带内容补不进空间（与「骨干强弱决定模块增益」的全局规律一致）；`split` 档 hf 三槽位共享同一幅幅值是有意简化的口径，方向信息依赖 x 主干自带；TransUNet 两档都是单 seed，只能作方向参考；所有跨库结论必须按库分别读，不能用一个库的结果覆盖另一个。
 

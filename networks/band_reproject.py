@@ -17,7 +17,7 @@ DDBE 四级 Haar +0.435 / HD 0.6292、单尺度拉普拉斯 +0.506 / HD 0.6581�
 
 结构（每级）
 ------------
-    hf  = |Laplacian| 细节（半分辨率，z-score 后上采样回原尺寸）
+    hf  = avg_pool2d(|Laplacian|, 2) 半分辨率高频（再上采样回原尺寸）
     lf  = Haar LL 低频（同上）
     ctx = 5×5 depthwise → GroupNorm → 1×1        # 覆盖本数据集散斑相关尺度
     y   = x + proj([hf, lf, ctx])                # proj 权重与 bias 全零初始化 ⇒ 恒等起步
@@ -53,7 +53,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .wavelet import laplacian_split_channels
+from .lap import laplacian_mag
+from .wavelet import haar_dwt_channels
 
 
 def band_reproject_params(channels):
@@ -96,11 +97,10 @@ class BandReproject(nn.Module):
                                  persistent=False)
 
     def forward(self, x, spatial_gate=None, return_map=False):
-        ll, details = laplacian_split_channels(x)
-        # 三个细节槽位共享同一幅幅值（见 wavelet.laplacian_split_channels），取均值而非求和
-        h = (details[0] + details[1] + details[2]) / 3.0
-        hf = F.interpolate(h, size=x.shape[-2:], mode='bilinear', align_corners=False)
-        lf = F.interpolate(ll, size=x.shape[-2:], mode='bilinear', align_corners=False)
+        hf = F.interpolate(F.avg_pool2d(laplacian_mag(x), 2), size=x.shape[-2:],
+                           mode='bilinear', align_corners=False)
+        lf = F.interpolate(haar_dwt_channels(x)[0], size=x.shape[-2:],
+                           mode='bilinear', align_corners=False)
         ctx = self.ctx_pw(self.ctx_norm(self.ctx_dw(x)))
 
         if self.control:

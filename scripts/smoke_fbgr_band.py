@@ -126,16 +126,7 @@ ok1, up = check('UNet', build_unet, [
 ok1 &= (up['fgr_band'] - up['fgr_whole']) == 960
 print('[UNet] band - whole = %d (expect 960)' % (up['fgr_band'] - up['fgr_whole']))
 
-# ---- 2. full 档：hfe+fgr_band vs hfe 基线；FGR 增量必须与它在 baseline 上的增量一致 ----
-ok2, uph = check('UNet hfe', build_unet, [
-    ('hfe', dict(edge_in=True)),
-    ('hfe+fgr_band', dict(edge_in=True, fgr=True, fgr_mode='band')),
-], x)
-ok2 &= (uph['hfe+fgr_band'] - uph['hfe']) == (up['fgr_band'] - up['baseline'])
-print('[UNet hfe] full - hfe = %d (expect %d, same FGR stack on both bases)'
-      % (uph['hfe+fgr_band'] - uph['hfe'], up['fgr_band'] - up['baseline']))
-
-# ---- 3. R50：分带档透传（vit_seg_modeling 侧挂载）----
+# ---- 2. R50：分带档透传（vit_seg_modeling 侧挂载）----
 ok3, rp = check('R50 vitL0', build_r50, [
     ('baseline', {}),
     ('fgr_band', dict(fgr=True, fgr_mode='band')),
@@ -153,6 +144,6 @@ print('[R50] band-baseline = %d (expect %d = sum of 4 band modules)'
 ok &= grad_check()
 ok &= arg_check()
 
-ok = ok and ok1 and ok2 and ok3
+ok = ok and ok1 and ok3
 print('SMOKE OK' if ok else 'SMOKE FAILED')
 sys.exit(0 if ok else 1)

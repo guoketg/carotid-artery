@@ -25,7 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .lap import laplacian_full_channels, laplacian_mag
-from .wavelet import haar_dwt_channels
+from .wavelet import haar_dwt_channels, laplacian_split_channels
 
 
 def _dct_bases(channels, height, width, n_freq=16):
@@ -137,16 +137,15 @@ class FGRCross(nn.Module):
     """
 
     def __init__(self, channels, height, width, n_freq=16, mode="whole",
-                 skip_channels=None, require_skip=False, band="lapf"):
+                 skip_channels=None, require_skip=False, band="lapf", diff=False):
         super().__init__()
-        if band != "lapf":
-            raise ValueError(
-                "FGRCross: band=%r 不支持；split 已删除，lap 不再对齐小波，只保留 'lapf'"
-                % (band,))
+        if band not in ("lapf", "split"):
+            raise ValueError("FGRCross: band=%r 不支持，只保留 'lapf' / 'split'" % (band,))
         C = channels
         self.C = C
         self.mode = mode
         self.band = band
+        self.diff = bool(diff)
         # require_skip（2026-11-30）：该级在 n_skip 覆盖范围内，skip 必须到位。
         # 缺 skip 时直接抛错，不再退回取 x —— 旧兜底把接线 bug 变成了「自门控」
         # 的合法读数（R50 四臂作废），静默失败比崩溃代价大得多。
@@ -157,21 +156,27 @@ class FGRCross(nn.Module):
         self.sk_c = C if skip_channels is None else skip_channels
         self.proj_s = (nn.Conv2d(self.sk_c, C, 1, bias=False)
                        if self.sk_c != C else nn.Identity())
-        self.gate = nn.Linear(2 * C, C)
-        self.fuse = nn.Conv2d(C, C, 1)
+        if band == "split":
+            self.gate = nn.Linear(3 * C, 2 * C)
+            self.fuse = nn.Conv2d(2 * C, C, 1)
+            dct_ch = 3 * C
+        else:
+            self.gate = nn.Linear(2 * C, C)
+            self.fuse = nn.Conv2d(C, C, 1)
+            dct_ch = 2 * C
         nn.init.zeros_(self.gate.weight)
         nn.init.constant_(self.gate.bias, 2.0)
         nn.init.zeros_(self.fuse.weight)
         nn.init.zeros_(self.fuse.bias)
         self.register_buffer(
-            'dct_base', _dct_bases(2 * C, height, width, n_freq), persistent=False)
+            'dct_base', _dct_bases(dct_ch, height, width, n_freq), persistent=False)
 
     @staticmethod
-    def _hf(x):
-        hf = laplacian_mag(x)
-        lf = F.interpolate(haar_dwt_channels(x)[0], size=x.shape[-2:],
-                           mode="bilinear", align_corners=False)
-        return hf, lf
+    def _split_bands(x):
+        """split 档：hf = |d0|+|d1|+|d2|（同一幅拉普拉斯复制三份），lf = Haar LL。"""
+        ll, details = laplacian_split_channels(x)
+        hf = details[0].abs() + details[1].abs() + details[2].abs()
+        return hf, ll
 
     def forward(self, x, skip=None, up=None):
         def at(t, ref):
@@ -185,6 +190,30 @@ class FGRCross(nn.Module):
             src = x                      # 仅 n_skip 之外的级（如 R50 第 4 级 224²）
         else:
             src = skip
+        if self.band == "split":
+            # split 档（历史口径）：hf 来自 skip 的池化 Laplacian（3× 平滑副本），
+            # lf 来自解码上采样支的 Haar LL；diff 时各减公共部分。
+            hf_s, ll_s = self._split_bands(src)
+            hf_x, _ = self._split_bands(x)
+            lf_src = x if up is None else up
+            ll_up = laplacian_split_channels(lf_src)[0]
+            if self.sk_c != self.C:
+                if hf_s.shape[1] != self.sk_c:
+                    raise RuntimeError(
+                        'FGRCross(split): skip 通道 %d ≠ 声明的 skip_channels %d'
+                        % (hf_s.shape[1], self.sk_c))
+                hf_s = self.proj_s(hf_s)
+                ll_s = self.proj_s(ll_s)
+            hf_s, hf_x = at(hf_s, x), at(hf_x, x)
+            ll_up, ll_s = at(ll_up, x), at(ll_s, x)
+            if self.diff:
+                hf = F.relu(hf_s - hf_x)
+                lf = ll_up - ll_s
+            else:
+                hf, lf = hf_s, ll_up
+            z = (torch.cat([x, hf, lf], dim=1) * self.dct_base.unsqueeze(0)).sum(dim=(2, 3))
+            w = torch.sigmoid(self.gate(z)).unsqueeze(-1).unsqueeze(-1)
+            return x + self.fuse(w * torch.cat([hf, lf], dim=1))
         # lapf 档：hf 只过一次全分辨率 Laplacian，不拆子带、不取低频、不做差分。
         hf_s = laplacian_full_channels(src)
         if self.sk_c != self.C:
@@ -306,24 +335,28 @@ class FGR(nn.Module):
 
     def __init__(self, channels, height, width, n_freq=16, mode="whole", band="lapf"):
         super().__init__()
-        if band != "lapf":
-            raise ValueError(
-                "FGR: band=%r 不支持；split 已删除，lap 不再对齐小波，只保留 'lapf'"
-                % (band,))
+        if band not in ("lapf", "split"):
+            raise ValueError("FGR: band=%r 不支持，只保留 'lapf' / 'split'" % (band,))
         C = channels
         self.mode = mode
         self.band = band
         # band='lapf'（2026-12-01 用户口径）：频带支只过一个全分辨率 Laplacian 算子，
         # 不拆分、不池化回填、不留低频——去掉「为对齐小波变换」做的那套分解重建。
         # 门输入 2C（x、hf），输出 C 个逐通道门，改写核 C→C。
-        self.gate = nn.Linear(2 * C, C)
-        self.fuse = nn.Conv2d(C, C, 1)
+        if band == "split":
+            self.gate = nn.Linear(3 * C, 2 * C)
+            self.fuse = nn.Conv2d(2 * C, C, 1)
+            dct_ch = 3 * C
+        else:
+            self.gate = nn.Linear(2 * C, C)
+            self.fuse = nn.Conv2d(C, C, 1)
+            dct_ch = 2 * C
         nn.init.zeros_(self.gate.weight)
         nn.init.constant_(self.gate.bias, 2.0)
         nn.init.zeros_(self.fuse.weight)
         nn.init.zeros_(self.fuse.bias)
         self.register_buffer(
-            'dct_base', _dct_bases(2 * C, height, width, n_freq), persistent=False)
+            'dct_base', _dct_bases(dct_ch, height, width, n_freq), persistent=False)
         # 2026-11-25：门控加权边界损失（--loss rhd --rhd_gate 1）需要一张空间图。
         # 门 w 是逐通道标量、没有空间分辨率；这里导出「门控后的高频响应」：
         #   gated_hf = mean_c(w_hf) ⊙ mean_c(hf)，形状 (B,1,H,W)
@@ -333,6 +366,19 @@ class FGR(nn.Module):
         self.last_gated_hf = None
 
     def forward(self, x, return_gate=False):
+        if self.band == "split":
+            ll, details = laplacian_split_channels(x)
+            hf = F.interpolate(details[0].abs() + details[1].abs() + details[2].abs(),
+                               size=x.shape[-2:], mode="bilinear", align_corners=False)
+            lf = F.interpolate(ll, size=x.shape[-2:], mode="bilinear", align_corners=False)
+            z = (torch.cat([x, hf, lf], dim=1) * self.dct_base.unsqueeze(0)).sum(dim=(2, 3))
+            w = torch.sigmoid(self.gate(z)).unsqueeze(-1).unsqueeze(-1)
+            if self.export_hf:
+                w_hf = w.chunk(2, dim=1)[0]
+                self.last_gated_hf = (w_hf.mean(dim=1, keepdim=True)
+                                      * hf.mean(dim=1, keepdim=True)).detach()
+            y = x + self.fuse(w * torch.cat([hf, lf], dim=1))
+            return (y, w) if return_gate else y
         hf = laplacian_full_channels(x)
         z = (torch.cat([x, hf], dim=1) * self.dct_base.unsqueeze(0)).sum(dim=(2, 3))
         w = torch.sigmoid(self.gate(z)).unsqueeze(-1).unsqueeze(-1)

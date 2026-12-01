@@ -28,21 +28,22 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .wavelet import laplacian_split_channels
+from .lap import laplacian_mag
+from .wavelet import haar_dwt_channels
 
 
 def _haar_two_scale(x):
     """两级 Haar：返回 (hf1, hf2, lf)，均已双线性插值回输入分辨率。
 
-    hf1 = 一级细节 |LH|+|HL|+|HH|，hf2 = 二级细节（低频再分解），
-    lf = 二级近似 LL。三者通道数均等于 x 的通道数。
+    hf1 = avg_pool2d(|Laplacian|, 2)（一级），hf2 = 二级（对一级 LL 再取），
+    lf = 二级 Haar LL。三者通道数均等于 x 的通道数。
     """
-    ll1, d1 = laplacian_split_channels(x)
-    ll2, d2 = laplacian_split_channels(ll1)
     size = x.shape[-2:]
-    hf1 = F.interpolate(d1[0].abs() + d1[1].abs() + d1[2].abs(), size, mode="bilinear",
+    ll1 = haar_dwt_channels(x)[0]
+    hf1 = F.interpolate(F.avg_pool2d(laplacian_mag(x), 2), size, mode="bilinear",
                         align_corners=False)
-    hf2 = F.interpolate(d2[0].abs() + d2[1].abs() + d2[2].abs(), size, mode="bilinear",
+    ll2 = haar_dwt_channels(ll1)[0]
+    hf2 = F.interpolate(F.avg_pool2d(laplacian_mag(ll1), 2), size, mode="bilinear",
                         align_corners=False)
     lf = F.interpolate(ll2, size, mode="bilinear", align_corners=False)
     return hf1, hf2, lf

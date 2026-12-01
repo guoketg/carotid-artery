@@ -50,17 +50,7 @@ import torch.nn.functional as F
 from networks.unet import (BN_MOMENTUM, BasicBlock, DoubleBasicBlock, conv1x1,
                            conv3x3, down_conv, init_kaiming, make_downsample, up_conv)
 from networks.vit_seg_modeling_resnet_skip import ResNetV2, np2th
-from networks.wavelet import laplacian_full_channels, laplacian_split_channels
-
-
-def lap_split(x):
-    """一级拉普拉斯分解：返回 (B, 4C, H/2, W/2)，与 `haar_split` 同形。
-
-    高频基复用 §1.6 边缘算子测试的同一口径（4 邻域 Laplacian → abs → 逐样本
-    标准化），只做 depthwise 化 + 半分辨率池化；LL 沿用 Haar 低通。
-    """
-    ll, details = laplacian_split_channels(x)
-    return torch.cat([ll] + list(details), dim=1)
+from networks.lap import laplacian_full_channels
 
 
 def haar_split(x):
@@ -82,9 +72,6 @@ def _detail_split(x, op):
     与 `_split` 用同一批算子、同一口径，只是把 LL 那一路不送进后续 1×1。用途：
     `--dec_wrmm_nolf 1` 的「只有高频支 + 残差卷积支」两分支臂。
     """
-    if op == 'lap':
-        _, details = laplacian_split_channels(x)
-        return torch.cat(list(details), dim=1)
     # haar：按 2×2 相位拆四子带，只保留 LH/HL/HH（与 haar_split 同系数 0.5）
     x00 = x[:, :, 0::2, 0::2]
     x01 = x[:, :, 0::2, 1::2]
@@ -97,9 +84,7 @@ def _detail_split(x, op):
 
 
 def _split(x, op):
-    """wave_op → 一级频率分解；两种算子输出与 `haar_split` 逐位同形、零参数。"""
-    if op == 'lap':
-        return lap_split(x)
+    """wave_op → 一级 Haar 分解；输出与 `haar_split` 逐位同形、零参数。"""
     return haar_split(x)
 
 
@@ -137,8 +122,8 @@ class WRDM(nn.Module):
     消融开关（留一变量，其余结构不动）：
       - `use_wave=False`：只保留残差右支，去掉 Haar 左支、F1 与 Eq.(4)(5) 门控；
       - `use_gate=False`：两支都在，Eq.(4)(5) 换成固定等权 0.5，只去掉可学习软选择；
-      - `wave_op='lap'`：左支的 Haar 4 子带换成同一口径的拉普拉斯分解（零参数，
-        接口逐位不变），用于 §1.12 的算子替换。
+      - `wave_op='lapf'`：左支换成全分辨率 Laplacian 幅值（零参数，不分解、
+        不降采样，stride=2 时 2×2 池化对齐），用于 §1.12 的算子替换。
       - `stride=1`：分辨率不变的同级精炼模式（`enc='r50wrmm'` 用）。
         右支 stride 改 1；左支一级分解天然到 H/2，再插值回 H 后融合，
         因此四个输出形状与输入逐级相同，可原样挂在 R50 的四级特征上。
@@ -148,7 +133,7 @@ class WRDM(nn.Module):
                  stride=2, use_lowfreq=True):
         super(WRDM, self).__init__()
         self.stride = stride
-        if wave_op not in ('haar', 'lap', 'lapf'):
+        if wave_op not in ('haar', 'lapf'):
             raise ValueError('unknown wave_op: %r' % (wave_op,))
         self.use_wave = use_wave
         self.use_gate = use_gate and use_wave
@@ -198,7 +183,7 @@ class WRDM(nn.Module):
             return f_res
         if self.full_res:
             # lapf：全分辨率拉普拉斯幅值直接进 1×1。stride=2 时用 2×2 均值池化
-            # 对齐右支尺寸（与 `laplacian_split_channels` 的半分辨率口径同一池化），
+            # 对齐右支尺寸（半分辨率口径），
             # stride=1 时尺寸天然相同 —— 两种档位都没有上采样回填。
             m = laplacian_full_channels(x)
             if self.stride == 2:
@@ -498,7 +483,7 @@ class UNetWMREN(nn.Module):
         if ablate not in (None, '', 'no_wave', 'no_mlkm', 'no_rem', 'no_gate',
                           'unet_enc', 'unet_dec'):
             raise ValueError('unknown ablate: %r' % (ablate,))
-        if wave_op not in ('haar', 'lap'):
+        if wave_op not in ('haar', 'lapf'):
             raise ValueError('unknown wave_op: %r' % (wave_op,))
         if ablate == 'unet_enc' and wave_op != 'haar':
             raise ValueError('wave_op only applies to WRMM, not to unet_enc')

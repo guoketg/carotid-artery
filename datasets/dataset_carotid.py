@@ -9,7 +9,7 @@ import torch
 from scipy import ndimage
 from torch.utils.data import Dataset
 
-from datasets.label_edge_ops import label_edge_op
+
 
 DATA_ROOT = r"E:\mkl\code\datasets\Carotid2D"
 # 两个子集必须**分开**训练与评估，不能混合
@@ -194,23 +194,11 @@ def augment_align(image, label):
     return np.ascontiguousarray(image, dtype=np.float32), np.ascontiguousarray(label, dtype=np.float32)
 
 
-def sobel_edges(label):
-    """原始尺寸二值标签过 Sobel：梯度 > 0 置 1，其余 0（旧实验口径）。
-
-    注意与 trainer._edge_target 的区别：这里**不 resize**，边缘在原始小 crop
-    （如 42×63）上算出来，再随图像一起 nearest 放大到 224，边缘带宽度会被
-    放大同样的倍数（≈5 倍），前景占比从 ~2% 变成 ~12%。
-    """
-    gx = ndimage.sobel(label, axis=0, mode="nearest")
-    gy = ndimage.sobel(label, axis=1, mode="nearest")
-    return (np.hypot(gx, gy) > 0).astype(np.float32)
-
-
 class CarotidDataset(Dataset):
     """颈动脉斑块 2D 超声切片数据集，返回单通道图像与二值标签"""
 
     def __init__(self, root, list_file, split="train", img_size=224, augment=True, use_wavelet=False,
-                 gamma_aug=False, weight_file=None, edge_mode="", align_proto=False, a0_proto=False):
+                 gamma_aug=False, weight_file=None, align_proto=False, a0_proto=False):
         self.root = root
         self.split = split
         # 2026-11-20：对齐同组研究生的 UNet 复现口径（min-max + cv2 cubic + 强增强）。
@@ -224,9 +212,6 @@ class CarotidDataset(Dataset):
         self.use_wavelet = use_wavelet
         # BDFR-Net 论文的 augmentation 含 gamma 扰动；默认关，保持既有实验口径不变
         self.gamma_aug = gamma_aug
-        # 边缘监督分支的目标来源：'' = 不返回边缘（沿用 trainer 内的 224 形态学梯度）；
-        # 'sobel_orig' = 原始尺寸二值标签过 Sobel（>0→1）后再随图像放大到 224
-        self.edge_mode = edge_mode
         self.samples = read_list(list_file)
         if not self.samples:
             raise RuntimeError(f"列表为空: {list_file}")
@@ -265,7 +250,7 @@ class CarotidDataset(Dataset):
             image, label = image[..., image.shape[-1] // 2], label[..., label.shape[-1] // 2]
 
         label = (label > 0.5).astype(np.float32)
-        if self.a0_proto and self.edge_mode == "":
+        if self.a0_proto:
             # A0 口径：resize(双线性) → 分位 min-max → 温和增强
             image, label = resize_a0_pair(image, label, self.img_size)
             if self.augment:
@@ -277,7 +262,7 @@ class CarotidDataset(Dataset):
                 "case": rel,
                 "weight": torch.tensor(self.weights.get(rel, 1.0), dtype=torch.float32),
             }
-        if self.align_proto and self.edge_mode == "":
+        if self.align_proto:
             # 对齐口径：min-max → cv2 cubic resize → 强增强（不做 z-score，不改先 resize 的顺序）
             image = percentile_minmax(image)
             image, label = resize_pair_cv2(image, label, self.img_size)
@@ -292,30 +277,16 @@ class CarotidDataset(Dataset):
             }
         if self.augment:
             image, label = self._augment(image, label)
-        edge = sobel_edges(label) if self.edge_mode == "sobel_orig" else None
         image = normalize_image(image)
-        if edge is None:
-            image, label = resize_pair(image, label, self.img_size)
-            if self.edge_mode in ("roberts", "lap4", "canny", "pc"):
-                # 标签侧算子族：在 224 网格上对掩膜算，点集与形态学梯度真正不同
-                edge = label_edge_op(label, self.edge_mode)
-        else:
-            # 与 resize_pair 同一组 factors，边缘用 order=0 nearest 一起放大
-            factors = (self.img_size[0] / image.shape[0], self.img_size[1] / image.shape[1])
-            image, label = resize_pair(image, label, self.img_size)
-            edge = ndimage.zoom(edge, factors, order=0, mode="nearest")
-            edge = (edge > 0.5).astype(np.float32)
+        image, label = resize_pair(image, label, self.img_size)
         image = torch.from_numpy(image).unsqueeze(0).float()
 
-        batch = {
+        return {
             "image": image,
             "label": torch.from_numpy(label).long(),
             "case": rel,
             "weight": torch.tensor(self.weights.get(rel, 1.0), dtype=torch.float32),
         }
-        if edge is not None:
-            batch["edge"] = torch.from_numpy(edge).long()
-        return batch
 
 
 def build_splits(seed=1234, test_ratio=0.2):
