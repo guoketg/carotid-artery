@@ -271,9 +271,6 @@ class CarotidDataset(Dataset):
             if self.augment:
                 image, label = augment_a0(image, label)
             image = torch.from_numpy(image).unsqueeze(0).float()
-            if self.use_wavelet:
-                from networks.wavelet import build_three_channel
-                image = build_three_channel(image.unsqueeze(0))[0]
             return {
                 "image": image,
                 "label": torch.from_numpy(label).long(),
@@ -287,9 +284,6 @@ class CarotidDataset(Dataset):
             if self.augment:
                 image, label = augment_align(image, label)
             image = torch.from_numpy(image).unsqueeze(0).float()
-            if self.use_wavelet:
-                from networks.wavelet import build_three_channel
-                image = build_three_channel(image.unsqueeze(0))[0]
             return {
                 "image": image,
                 "label": torch.from_numpy(label).long(),
@@ -312,9 +306,6 @@ class CarotidDataset(Dataset):
             edge = ndimage.zoom(edge, factors, order=0, mode="nearest")
             edge = (edge > 0.5).astype(np.float32)
         image = torch.from_numpy(image).unsqueeze(0).float()
-        if self.use_wavelet:
-            from networks.wavelet import build_three_channel
-            image = build_three_channel(image.unsqueeze(0))[0]
 
         batch = {
             "image": image,

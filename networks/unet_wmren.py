@@ -50,17 +50,7 @@ import torch.nn.functional as F
 from networks.unet import (BN_MOMENTUM, BasicBlock, DoubleBasicBlock, conv1x1,
                            conv3x3, down_conv, init_kaiming, make_downsample, up_conv)
 from networks.vit_seg_modeling_resnet_skip import ResNetV2, np2th
-from networks.wavelet import laplacian_pyramid_channels, laplacian_split_channels
-
-
-def pyr_split(x):
-    """一级拉普拉斯金字塔分解：返回 (B, 4C, H/2, W/2)，与 `haar_split` 同形。
-
-    与 `lap_split` 的区别：不做 abs（保留符号），且三个细节槽是三个真实尺度
-    （全分辨率 / H/2 / H/4 的 DoG 带通），不是同一幅幅值图复制三份。
-    """
-    ll, details = laplacian_pyramid_channels(x)
-    return torch.cat([ll] + list(details), dim=1)
+from networks.wavelet import laplacian_full_channels, laplacian_split_channels
 
 
 def lap_split(x):
@@ -86,12 +76,30 @@ def haar_split(x):
     return torch.cat([ll, lh, hl, hh], dim=1)
 
 
+def _detail_split(x, op):
+    """wave_op → 只取高频细节（3C，半分辨率），**丢弃低频 LL**（2026-11-21 新增）。
+
+    与 `_split` 用同一批算子、同一口径，只是把 LL 那一路不送进后续 1×1。用途：
+    `--dec_wrmm_nolf 1` 的「只有高频支 + 残差卷积支」两分支臂。
+    """
+    if op == 'lap':
+        _, details = laplacian_split_channels(x)
+        return torch.cat(list(details), dim=1)
+    # haar：按 2×2 相位拆四子带，只保留 LH/HL/HH（与 haar_split 同系数 0.5）
+    x00 = x[:, :, 0::2, 0::2]
+    x01 = x[:, :, 0::2, 1::2]
+    x10 = x[:, :, 1::2, 0::2]
+    x11 = x[:, :, 1::2, 1::2]
+    lh = (x00 + x01 - x10 - x11) * 0.5
+    hl = (x00 - x01 + x10 - x11) * 0.5
+    hh = (x00 - x01 - x10 + x11) * 0.5
+    return torch.cat([lh, hl, hh], dim=1)
+
+
 def _split(x, op):
-    """wave_op → 一级频率分解；三种算子输出与 `haar_split` 逐位同形、零参数。"""
+    """wave_op → 一级频率分解；两种算子输出与 `haar_split` 逐位同形、零参数。"""
     if op == 'lap':
         return lap_split(x)
-    if op == 'pyr':
-        return pyr_split(x)
     return haar_split(x)
 
 
@@ -131,26 +139,31 @@ class WRDM(nn.Module):
       - `use_gate=False`：两支都在，Eq.(4)(5) 换成固定等权 0.5，只去掉可学习软选择；
       - `wave_op='lap'`：左支的 Haar 4 子带换成同一口径的拉普拉斯分解（零参数，
         接口逐位不变），用于 §1.12 的算子替换。
-      - `wave_op='pyr'`：左支换成拉普拉斯金字塔（DoG，3 个真实尺度、保留符号），
-        作为 §1.12 的「正统多尺度拉普拉斯分解」臂。
       - `stride=1`：分辨率不变的同级精炼模式（`enc='r50wrmm'` 用）。
         右支 stride 改 1；左支一级分解天然到 H/2，再插值回 H 后融合，
         因此四个输出形状与输入逐级相同，可原样挂在 R50 的四级特征上。
     """
 
     def __init__(self, ch_in, ch_out, use_wave=True, use_gate=True, wave_op='haar',
-                 stride=2):
+                 stride=2, use_lowfreq=True):
         super(WRDM, self).__init__()
         self.stride = stride
-        if wave_op not in ('haar', 'lap', 'pyr'):
+        if wave_op not in ('haar', 'lap', 'lapf'):
             raise ValueError('unknown wave_op: %r' % (wave_op,))
         self.use_wave = use_wave
         self.use_gate = use_gate and use_wave
         self.wave_op = wave_op
+        # use_lowfreq=False：丢掉低频 LL，只保留三个高频细节槽（2 分支臂）
+        self.use_lowfreq = bool(use_lowfreq)
+        # lapf：全分辨率拉普拉斯算子，直接出同形掩码 —— 不分解、不降采样、不插值回填
+        self.full_res = wave_op == 'lapf'
         if use_wave:
-            # 左支：Haar 分解 → 1×1 + BN + Sigmoid，得 X_HWD
+            # 左支：频率分解 → 1×1 + BN + Sigmoid，得 X_HWD
+            # use_lowfreq=False 时只喂 3C 细节，低频通路整条删掉；
+            # lapf 时只喂 1C 拉普拉斯幅值（无子带拼装，1×1 输入通道回到 ch_in）
             self.wave = nn.Sequential(
-                nn.Conv2d(ch_in * 4, ch_out, kernel_size=1, bias=False),
+                nn.Conv2d(ch_in * (1 if self.full_res else (4 if self.use_lowfreq else 3)),
+                          ch_out, kernel_size=1, bias=False),
                 nn.BatchNorm2d(ch_out, momentum=BN_MOMENTUM),
                 nn.Sigmoid(),
             )
@@ -183,11 +196,21 @@ class WRDM(nn.Module):
         f_res = self.res_block(self.res_down(x))
         if not self.use_wave:
             return f_res
-        f_hwd = self.wave(_split(x, self.wave_op))
-        if self.stride == 1:
-            # 精炼模式：一级分解落在 H/2，插值回右支尺寸后再融合
-            f_hwd = F.interpolate(f_hwd, size=f_res.shape[-2:], mode='bilinear',
-                                  align_corners=False)
+        if self.full_res:
+            # lapf：全分辨率拉普拉斯幅值直接进 1×1。stride=2 时用 2×2 均值池化
+            # 对齐右支尺寸（与 `laplacian_split_channels` 的半分辨率口径同一池化），
+            # stride=1 时尺寸天然相同 —— 两种档位都没有上采样回填。
+            m = laplacian_full_channels(x)
+            if self.stride == 2:
+                m = F.avg_pool2d(m, 2)
+            f_hwd = self.wave(m)
+        else:
+            f_hwd = self.wave(_split(x, self.wave_op) if self.use_lowfreq
+                              else _detail_split(x, self.wave_op))
+            if self.stride == 1:
+                # 精炼模式：一级分解落在 H/2，插值回右支尺寸后再融合
+                f_hwd = F.interpolate(f_hwd, size=f_res.shape[-2:], mode='bilinear',
+                                      align_corners=False)
         f1 = self.f1(torch.cat([f_hwd, f_res], dim=1))
         if self.use_gate:
             weight = torch.softmax(
@@ -475,7 +498,7 @@ class UNetWMREN(nn.Module):
         if ablate not in (None, '', 'no_wave', 'no_mlkm', 'no_rem', 'no_gate',
                           'unet_enc', 'unet_dec'):
             raise ValueError('unknown ablate: %r' % (ablate,))
-        if wave_op not in ('haar', 'lap', 'pyr'):
+        if wave_op not in ('haar', 'lap'):
             raise ValueError('unknown wave_op: %r' % (wave_op,))
         if ablate == 'unet_enc' and wave_op != 'haar':
             raise ValueError('wave_op only applies to WRMM, not to unet_enc')

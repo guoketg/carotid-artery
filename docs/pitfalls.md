@@ -11,6 +11,7 @@
 | 队列不自动续跑 | 机器重启/断电后队列停在中途 | 队列脚本无断点续跑逻辑 | 按 `logs/queue/*_status.csv` 手工 `-Skip` 已完成项重启 |
 | 误判"重复训练进程" | 杀掉一个"重复"的 python 后，正在跑的任务一起死（2026-11-04 CCFR A1 死于 stage2 ep11） | `venv\Scripts\python.exe` 只是启动器，会以**子进程**再拉起 `C:\Python\Python311\python.exe` 执行同一命令；`Get-Process python` 里两个同名进程属于**同一个 job** | 判重只看 `ParentProcessId` 与 `CreationDate`：子进程的父是 venv 那个即是同一任务；真正的重复任务表现为两个**互不为父子**的 train.py 根进程 |
 | WMI `-File` 形式后带 `*>> log` | 队列脚本启动后立刻退出：无 python 进程、无 job 日志，且日志路径被 `Join-Path` 建成了**目录**（2026-11-09） | WMI `Win32_Process.Create` **不经 shell 解析**：`-File script *>> log` 里的 `*>>` 与路径被当位置参数绑进脚本 `param`（$Python="*>>"、$Root=日志路径），脚本空转；Join-Path 照着跑把错误路径建成目录 | 要捕获队列脚本自身输出，必须用 `-Command "& 'script.ps1' *>> 'log'"` 包装形式；`-File` 形式只裸跑脚本、不带任何重定向参数 |
+| 运行中热改队列优先级表 | 三条队列全活着、GPU 全空、状态 CSV 只有表头，空转 115.6 min（2026-11-30，**第四次互锁**） | `Get-SelfQueuePriority` 的自值缓存只算一次永不刷新，而他人优先级按表 mtime 实时重读；改表后 A 自认 14 看 B=57、B 自认 27 看 A=58，互相认为对方更高 → 成环。与 11-17 第三次同根因，当时只修了「他人」这一路 | **新批次一律写清单交 `queue_gpu_supervisor.ps1` 单消费者，不要用优先级**；非要用旧 `-QueueScript` 路径则：表值只在启动前改、同时只挂一条旧队列、挂载后回读 `Get-BlockReason`。判据：GPU 空 + 队列活 + note 里没有 `trainer running` = 环。详见 [queue-scheduler.md §10](queue-scheduler.md) |
 
 ## 2. Windows / PowerShell 环境
 

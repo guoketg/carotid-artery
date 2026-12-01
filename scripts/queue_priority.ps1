@@ -35,10 +35,32 @@
 #   Set-QueuePriority <n> 仍可调用，但只做一致性自检（数值以本表为准）。
 
 $script:QueuePriorityTable = @(
+    @{ pat = "queue_a0_topk_dose.ps1";           p = 13 },  # topk 剂量/时程/形状八臂（用户 2026-11-30「权重起始小末段大」+「远端梯度对比」+「SPARC 也验证」）；排在 topk 六臂之后
+    @{ pat = "queue_fgr_v3_r50.ps1";             p = 12 },  # FGR-Cross v3 的 R50 版；2026-11-30 13:45 由 13 降为 12，排在 topk(14)/dose(13) 之后（重启后生效）
+    @{ pat = "queue_a0_rhd_topk.ps1";            p = 14 },  # RHD topk 剖面六臂（两侧各取最远 k 个、分母固定 k）。2026-11-30 曾提到 58 想让六臂连贯跑完，反而触发互锁（运行中进程自值钉死在 14），已回退为 14，改用「其他队列一律低于 14」来保证顺序
+    @{ pat = "queue_fgr_v3_unet.ps1";            p = 16 },  # （已停）U-Net v3 六臂；2026-11-30 用户改验证网格为 R50，由 queue_fgr_v3_r50 取代
+    @{ pat = "queue_a0_rhdcvar.ps1";             p = 13 },  # rhdcvar（RHD × CVaR 按距离轴分工）四臂；用户 2026-11-29 提出「结合两者特征改损失」，排在 cvar 四臂之后
+        @{ pat = "queue_rost_r50.ps1";             p = 12 },  # ROST 冻结档六臂（阶段一基线权重 + 只训改写器/头/解码器三档 × ZN/SPARC；用户 2026-11-29 指派「先都试一下」，排在 rhdcvar 之后接卡）
+    @{ pat = "queue_a0_cvar.ps1";               p = 11 },  # CVaR 尾部损失的 A0 口径四臂（U-Net/R50 × SPARC/ZN，--tl_base bce_dice_sum；用户 2026-11-29 指派「a0 下没有就补上」，卡空即跑）
+    @{ pat = "queue_fgr_cross_unet.ps1";         p = 10 },  # U-Net 上 FGR-Cross 四臂（2026-11-28 用户指派「扩展到 UNet 上」；已收口。2026-11-29 由 1 改为 10：p=1 与 UnknownQueuePriority 同值，自检脚本会把它误判成「未登记」，info 见 check_queue_priority.ps1 的注册判据）
+    @{ pat = "queue_lit_loss.ps1";               p = 9 },  # 三项文献族附加损失六臂（Poly-1 / 软周长 / 边缘梯度对齐；用户 2026-11-28 指令「先尝试一下这些方案」，排在 U-Net FGR-Cross 之后接卡）
+    @{ pat = "queue_fgr_cross.ps1";              p = 20 },  # FGR-Cross 四臂（skip 高频 + 上采样支低频的分工回注；用户 2026-11-28 指派，排在 RHD v3 之后）
+    @{ pat = "queue_rhd_v3.ps1";                 p = 52 },  # RHD 第三代剖面六臂（窗口 16 / 误差区均值 / 温和尾部；导师要求「ResNet 上找稳定增益」，2026-11-28 指派；卡空即跑）
+    @{ pat = "queue_a0_boundary_matrix.ps1";     p = 50 },  # Boundary Loss 三臂 × 四格 12 run（用户 2026-11-27 指派，A0 口径；卡空即跑）
+    @{ pat = "queue_a0_boundary_sched.ps1";      p = 45 },  # Boundary 动态权重四臂（导师要求「起始小、末段大」，排在固定权重矩阵之后）
+    @{ pat = "queue_a0_base_3seed.ps1";          p = 60 },  # 基线（U-Net/R50）3-seed 补齐八臂（2026-11-26 用户指派："基线的3seed都要补上"；主表配对检验要用，最高）
+    @{ pat = "queue_a0_fgr_3seed.ps1";           p = 33 },  # FGR 跨中心主线的 3-seed（U-Net×SPARC/ZN，seed 317/1029）+ DDBE(lapf)+FGR 叠加两臂（2026-11-25 用户指派，最高）
+    @{ pat = "queue_a0_fgr_rhd_gate.ps1";        p = 3 },   # 门控加权区域 HD 损失两臂（FGR 门控高频图作掩码；用户 2026-11-25 指派，明确"排在队尾"，单进程独占）
     @{ pat = "queue_a0_wrmm.ps1";                p = 32 },  # A0 配方 + 新划分 + best-val，跑解码器 WRMM 八臂（用户 2026-11-21 直接指派，最高）
     @{ pat = "queue_repro_a0.ps1";               p = 31 },  # 复现同组研究生 A0（主表 U-Net 行；老师要求一致）
     @{ pat = "queue_align_unet.ps1";             p = 30 },  # UNet 复现口径对齐（同组研究生配置；老师要求结果一致，用户 2026-11-20 直接指派）
+    @{ pat = "queue_a0_wrdm_rhd.ps1";           p = 31 },  # 解码器 WRDM(lap，不含 MLKM) + RHD 联合四臂（{UNet,R50}×{SPARC,ZN}；用户 2026-11-21 指派，等卡先跑）
+    @{ pat = "queue_a0_nolf_r50.ps1";            p = 30 },  # 解码器 WRDM 丢低频 LL 在 R50+DecoderCup 宿主的两臂（补 nolf 的 2x2 缺格；用户 2026-11-21 指派）
     @{ pat = "queue_a0_matrix.ps1";              p = 29 },  # A0 配方 + 研究生划分 + best-val：2x2 消融重跑 16 臂（DDBE+lap / RHD / 叠加 / FGR），基线由 a0_wrmm 提供（用户 2026-11-21 指派）
+    @{ pat = "queue_a0_fgr_rhd.ps1";             p = 28 },  # FGR(解码器四级)+RHD 组合四臂，补齐 FGR 版 2x2 表的「组合」行（用户 2026-11-21 指派，排在 matrix 之后）
+    @{ pat = "queue_a0_nolf.ps1";                p = 31 },  # 解码器 WRDM 丢低频 LL 的两分支臂（高频细节 + MLKM），单变量对 wrmmlap；不抢在跑的训练，等 wrmm 收口后接卡（用户 2026-11-21 指派）
+    @{ pat = "queue_a0_nolf_all.ps1";            p = 30 },  # 低频一律去掉（2026-11-24 用户定案）：WRDM(lap)+nolf 四臂 + DDBE v1/v2 去 LF 八臂，共 12 臂
+    @{ pat = "queue_a0_lf_rerun.ps1";            p = 29 },  # DDBE+lap 原口径（保留 LF）重跑八臂，跟在 nolf_all 之后（同格成对，tag=lf 另立目录）
     @{ pat = "queue_c2d_ddbe_ref_fill.ps1";      p = 23 },  # DDBE+lap+RHD 2×2 矩阵的两条缺失参照（U-Net×ZN 结构单挂、R50×ZN RHD I2 单挂）；用户 2026-11-20 指派「很关键」
     @{ pat = "queue_c2d_dec_wrmm.ps1";           p = 22 },  # 解码器 WRMM 四臂（Zhongnan/SPARC × R50+DecoderCup / U-Net）+ 重跑 R50 FGR+RHD I6（用户 2026-11-20 直接指派，最高）
     @{ pat = "queue_c2d_edge_bigate.ps1";        p = 21 },  # 双向逐级门控边缘支单臂（用户 2026-11-20 直接指派，最高；待当前训练收口后立刻起跑）
@@ -52,8 +74,13 @@ $script:QueuePriorityTable = @(
     @{ pat = "queue_c2d_brp_r50.ps1";            p = 26 },  # R50 编码器分带重投影位置消融（用户 2026-11-18 直接指派，先排上队）
     @{ pat = "queue_c2d_ddbe_lap_hosts.ps1";     p = 18 },  # DDBE+拉普拉斯结构 / RHD 融合：U-Net 单挂 + U-Net 融合(I6) + R50 融合(I2)（用户 2026-11-19 直接指派）
     @{ pat = "queue_c2d_wrmm_lap_rhd.ps1";       p = 17 },  # WRMM 编码器 + lap + RHD（U-Net 侧 I6 / ResNet 侧 I2，SPARC 与 Zhongnan 各两臂）（用户 2026-11-19 直接指派）
+    @{ pat = "queue_c2d_edge_dist.ps1";          p = 3 },   # 边缘头距离项两臂快速筛查（老师 2026-11-24 要求；**2026-11-24 19:40 用户指令改排到队尾**：它 19:14 抢卡与 A0 队列并行，两 trainer 同卡、10.9/12 GB，极易 OOM，故降到 p=3，跑完 A0 队列（p=30）后才接卡）
+    @{ pat = "queue_c2d_edge_dtpen.ps1";         p = 3 },
+    @{ pat = "queue_c2d_edge_attrib.ps1";        p = 3 },   # 2026-11-25 三档归因（基线/边缘/边缘+距离，SPARC+ZN 各两条），排尾串行   # 2026-11-25 恢复 11-24 19:05 未跑成的 ED-PUNET-SPARC-EB-DTPEN-SGD200；同样排尾，单进程独占
+    @{ pat = "queue_a0_wrdm_rhd_lapf.ps1";       p = 3 },   # 2026-11-25 表4 四格空白：WRDM(lapf, 无低频)+RHD 四臂；与 edge_attrib 同级，靠 PID 排其后，仍是单进程独占
     @{ pat = "queue_c2d_ddbe_lap_rhd_zn.ps1";    p = 15 },  # DDBE+lap+RHD 的 Zhongnan 训练版两臂（用户 2026-11-19 直接指派）
     @{ pat = "queue_c2d_tu_lap_rhd.ps1";         p = 14 },  # 完整 TransUNet 上的 DDBE+lap(+RHD I2)（用户 2026-11-19 显式授权解封）
+    @{ pat = "queue_c2d_tu_ddbe_fgr_rhd.ps1";    p = 13 },  # 完整 TransUNet 上 DDBE(lapf)+FGR+RHD 九臂（用户 2026-11-27 指派；两库全归因）
     @{ pat = "queue_c2d_cross_center_matrix.ps1"; p = 2 },  # 跨中心矩阵（纯推理）；刻意最低，永不阻塞训练
     @{ pat = "queue_c2d_rhd_r50_term.ps1";       p = 16 },  # RHD term 补齐：h / ah 在默认 ResNet50（R50+DecoderCup）上（用户 2026-11-19 直接指派）
     @{ pat = "queue_c2d_distloss_unet.ps1";      p = 20 },  # U-Net 距离类损失机制筛选（剩余两臂）
@@ -63,6 +90,9 @@ $script:QueuePriorityTable = @(
     @{ pat = "queue_c2d_cluster_weight_v2.ps1";  p = 7 },  # 聚类样本加权在 U-Net / 纯 R50 上的验证 4 臂（老师要求补跑）
     @{ pat = "queue_c2d_cvar_unet_w02.ps1";      p = 6 },  # U-Net 上 cvartail λ=0.2 单臂（用户 2026-11-18 直接指派，等聚类批之后）
     @{ pat = "queue_c2d_rhd_zn.ps1";             p = 6 },  # RHD sym I6 补 Zhongnan 两格（用户 2026-11-18 直接指派，等聚类批之后）
+    @{ pat = "queue_old_ddbe_lapf.ps1";          p = 7 },   # 旧口径（86% U-Net 那代）DDBE 只挂 lapf 四臂；2026-11-26 用户指派，已被下方矩阵脚本取代（保留登记避免当成未登记队列）
+    @{ pat = "queue_old_matrix_ddbe_rhd.ps1";    p = 6 },   # 旧口径 DDBE(lapf)×RHD 矩阵十臂（UNet I6 / R50 I2，无低频）；用户 2026-11-26 指派，单卡串行
+    @{ pat = "queue_r50_loss_tail.ps1";           p = 4 },   # R50+DecoderCup 三条非贴边损失筛选（mom/bdice/farfp；用户 2026-11-27 指派「排到队伍尾部」）
     @{ pat = "queue_c2d_stack.ps1";              p = 5 }   # 叠加批（结构+损失）：等当日全部队列收口后再跑
 )
 # 未登记的队列按最低优先级处理：它自己等所有登记队列，登记队列只等比自己高的。
@@ -73,6 +103,7 @@ $script:SelfPriorityCache = $null
 $script:QueuePriorityPath = Join-Path $PSScriptRoot "queue_priority.ps1"
 $script:TableCache = $null
 $script:TableCacheStamp = $null
+$script:SelfPriorityStamp = $null
 
 # 优先级表按文件 mtime 重读：队列进程先启动、表项后补时（2026-11-17 16:30 事故），
 # 已启动的进程也必须能看到新增条目，否则「我眼中的别人」与「别人眼中的自己」不一致 → 成环。
@@ -81,7 +112,7 @@ function Get-QueuePriorityTable {
     $stamp = (Get-Item -LiteralPath $script:QueuePriorityPath).LastWriteTimeUtc.Ticks
     if ($null -ne $script:TableCache -and $script:TableCacheStamp -eq $stamp) { return $script:TableCache }
     $txt = Get-Content -LiteralPath $script:QueuePriorityPath -Raw -Encoding UTF8
-    $ms = [regex]::Matches($txt, '@\{\s*pat\s*=\s*"([^"]+)"\s*,\s*p\s*=\s*(\d+)\s*\}')
+    $ms = [regex]::Matches($txt, '@\{\s*pat\s*=\s*"([^"]+)"\s*[;,]?\s*p\s*=\s*(\d+)\s*\}')
     if ($ms.Count -eq 0) { return $script:QueuePriorityTable }
     $script:TableCache = @($ms | ForEach-Object { @{ pat = $_.Groups[1].Value; p = [int]$_.Groups[2].Value } })
     $script:TableCacheStamp = $stamp
@@ -97,11 +128,22 @@ function Get-QueuePriorityOf {
     return [int]$script:UnknownQueuePriority
 }
 
-# 本进程的优先级：只从「本进程 CommandLine 查表」得到，缓存一次。
+# 本进程的优先级：只从「本进程 CommandLine 查表」得到。
 # WMI 偶发读不到（2026-11-17 干跑时出现过一次，返回了未登记值 1）：重试 3 次；
 # 若始终拿不到 CommandLine，则**不写缓存**，让后续调用还能纠正，避免把错误值钉死。
+#
+# 2026-11-30 13:40 第四次互锁（空转 1h53m）：自优先级缓存**只算一次、永不刷新**，
+# 而「别人的优先级」是按表 mtime 实时重读的。运行中把 queue_a0_rhd_topk 的表值 14→58 后，
+# 该进程仍自认 14、看 dose=57 于是等；dose 自认 27、看 topk=58 也等 → 成环。
+# 修法：自优先级缓存与表 mtime 绑定，表一变就重算，保证「我眼中的我」恒等于「别人眼中的我」。
 function Get-SelfQueuePriority {
-    if ($null -ne $script:SelfPriorityCache) { return [int]$script:SelfPriorityCache }
+    $stampNow = $null
+    if (Test-Path -LiteralPath $script:QueuePriorityPath) {
+        $stampNow = (Get-Item -LiteralPath $script:QueuePriorityPath).LastWriteTimeUtc.Ticks
+    }
+    if ($null -ne $script:SelfPriorityCache -and $script:SelfPriorityStamp -eq $stampNow) {
+        return [int]$script:SelfPriorityCache
+    }
     $cl = $null
     for ($i = 0; $i -lt 3 -and -not $cl; $i++) {
         try {
@@ -112,7 +154,10 @@ function Get-SelfQueuePriority {
     }
     if (-not $cl) { $cl = [Environment]::CommandLine }
     $val = [int](Get-QueuePriorityOf $cl)
-    if ($cl) { $script:SelfPriorityCache = $val }
+    if ($cl) {
+        $script:SelfPriorityCache = $val
+        $script:SelfPriorityStamp = $stampNow
+    }
     return $val
 }
 
@@ -140,8 +185,27 @@ function Test-QueuePreempts {
 }
 
 function Get-TrainingProcess {
-    Get-CimInstance Win32_Process -Filter "name='python.exe'" |
-        Where-Object { $_.CommandLine -like "*train.py*" }
+    # WMI 的 CommandLine 偶发读空：2026-11-24 19:14 两个队同时起了 trainer（SGD 与 A0 并行抢卡、
+    # 显存顶到 10.9/12 GB、ZN 臂 epoch 从 33 s 拖到 80 s），根因之一就是这里单次读不到 python 却当成空卡。
+    # 改为重试 3 次，任一次读到就返回。
+    for ($i = 0; $i -lt 3; $i++) {
+        $procs = @(Get-CimInstance Win32_Process -Filter "name='python.exe'" |
+            Where-Object { $_.CommandLine -like "*train.py*" })
+        if ($procs.Count -gt 0) { return $procs }
+        Start-Sleep -Milliseconds 400
+    }
+    return @()
+}
+
+# 「卡上是不是真空」的稳定判定：连续 QuietSec 秒都读不到 train.py 才放行。
+# 用于堵住「A 队刚起 python、B 队恰好在同一毫秒看到空卡」的并行竞态（Enter-LaunchLock 只保护启动瞬间，
+# 不保护运行期，所以必须在启动前再确认一次静默窗口）。
+function Wait-GpuQuiet {
+    param([int]$QuietSec = 10, [int]$PollSec = 5)
+    while (@(Get-TrainingProcess).Count -gt 0) { Start-Sleep -Seconds $PollSec }
+    Start-Sleep -Seconds $QuietSec
+    if (@(Get-TrainingProcess).Count -gt 0) { return $false }
+    return $true
 }
 
 # 返回「严格优先于本队列」的其它队列进程（默认实现；需要额外开关的脚本可自行包装本函数）
@@ -176,19 +240,39 @@ function Test-IsQueueInvocation {
 # 锁只在「一次训练真正在跑」期间持有；进程被强杀会留下残锁，超时后带警告放行，不会永久锁死。
 function Enter-LaunchLock {
     param([int]$TimeoutSec = 180)
+    # 2026-11-24 19:14 事故：锁文件存在但旧实现不认持有者，等 180 s 后当「残锁」放行，
+    # 于是第二个队直接起 trainer，与正在跑的那条并行抢卡（10.9/12 GB）。现在把持有者 PID 写进锁里：
+    # 持有者进程活着 -> 无限期等；持有者已死且卡上无 trainer -> 清锁重抢；只有「已死且无 trainer」才放行。
     $lockPath = Join-Path $env:TEMP 'carotid_gpu_launch.lock'
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
-    while ((Get-Date) -lt $deadline) {
+    while ($true) {
         try {
             $fs = [System.IO.File]::Open($lockPath, 'CreateNew', 'Write', 'None')
-            $fs.Close()
+            $writer = New-Object System.IO.StreamWriter($fs)
+            $writer.Write("$PID")
+            $writer.Close()
             return $lockPath
         } catch {
+            $holder = $null
+            if (Test-Path -LiteralPath $lockPath) {
+                try { $holder = (Get-Content -LiteralPath $lockPath -Raw -ErrorAction Stop).Trim() } catch { $holder = $null }
+            }
+            $holderAlive = $false
+            if ($holder -and ($holder -match '^\d+$')) {
+                $holderAlive = [bool](Get-Process -Id ([int]$holder) -ErrorAction SilentlyContinue)
+            }
+            $hasTrainer = (@(Get-TrainingProcess).Count -gt 0)
+            if (-not $holderAlive -and -not $hasTrainer) {
+                Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
+                continue
+            }
+            if (-not $holderAlive -and ((Get-Date) -ge $deadline)) {
+                Write-Host "[lock] 警告：等锁 ${TimeoutSec}s，持有者进程已消失（无 trainer），按残锁处理并放行"
+                return $null
+            }
             Start-Sleep -Milliseconds 500
         }
     }
-    Write-Host "[lock] 警告：等锁超过 ${TimeoutSec}s，按残锁处理并放行（请人工确认没有第二个 trainer）"
-    return $null
 }
 
 function Exit-LaunchLock {
@@ -222,3 +306,5 @@ function Get-BlockReason {
     if ($parts.Count -eq 0) { return "none" }
     return ($parts -join ' | ')
 }
+
+

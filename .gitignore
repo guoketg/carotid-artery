@@ -12,10 +12,18 @@ local/
 *.key
 *.dpapi
 
-# 图像/文档产物一律不进仓库（PNG/PDF 都不上传 GitHub，仅保留在本地）
+# 图像/文档产物一律不进仓库（PNG/PDF/DOCX 都不上传 GitHub，仅保留在本地）
 *.pdf
 *.png
+*.docx
+~$*
 !docs/assets/**/*.pdf
+
+# 本地备份与临时工作目录
+*.bak_*
+edgeop_work/
+_tmp_*
+scripts/tmp_*
 
 # 论文全文提取文本，版权内容不入库
 docs/papers_txt/
@@ -29,6 +37,7 @@ datasets/split/
 patient*
 case*
 *.pth
+*.pt
 *.npz
 model/
 pdf/

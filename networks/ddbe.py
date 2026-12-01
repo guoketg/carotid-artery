@@ -16,7 +16,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .wavelet import _HAAR, laplacian_pyramid_channels, laplacian_split_channels
+from .wavelet import _HAAR
+from .lap import laplacian_full_channels
 
 
 def dwt_haar(x):
@@ -99,29 +100,38 @@ class DDBE(nn.Module):
     前向与本改动之前逐位相同，历史快照不受影响。
     """
 
-    def __init__(self, channels, hf_op='haar'):
+    def __init__(self, channels, hf_op='haar', nolf=False):
         super().__init__()
-        if hf_op not in ('haar', 'lap', 'pyr', 'none', 'plain'):
+        if hf_op not in ('haar', 'none', 'plain', 'lapf'):
             raise ValueError('unknown hf_op: %r' % (hf_op,))
         self.hf_op = hf_op
+        # nolf（2026-11-24）：整条 LF 支不建，fuse 由 3C 改 2C，与 --dec_wrmm_nolf 同口径
+        self.nolf = bool(nolf)
+        # lapf（2026-11-24）：HF 支只过一次全分辨率拉普拉斯卷积——不分解、不上采样回填。
+        # 该模式下 LF 支必然缺席（LL 是半分辨率的，要融回来就得插值），强制 nolf=True。
+        self.full_res = hf_op == 'lapf'
+        if self.full_res and not self.nolf:
+            raise ValueError('hf_op=lapf 要求 nolf=True（全分辨率 lap 无子带，LF 支无从谈起）')
         C = channels
         self.eca = ECA()
-        # HF 支
-        self.hf_in = nn.Conv2d(3 * C, C, 1)
+        # HF 支（lapf 时 1×1 吃 C 通道的全分辨率幅值，否则吃 3C 子带）
+        self.hf_in = nn.Conv2d(C if self.full_res else 3 * C, C, 1)
         self.hf_conv = nn.Conv2d(C, C, 3, padding=1, bias=False)
         self.hf_bn = nn.BatchNorm2d(C)
-        self.hf_up = nn.ConvTranspose2d(C, C, kernel_size=4, stride=2, padding=1)
+        if not self.full_res:
+            self.hf_up = nn.ConvTranspose2d(C, C, kernel_size=4, stride=2, padding=1)
         self.hf_ca = ChannelAttention(C)
-        # LF 支
-        self.lf_in = nn.Conv2d(C, C, 5, padding=2, bias=False)
-        self.lf_bn = nn.BatchNorm2d(C)
-        self.lf_ca = ChannelAttention(C)
+        # LF 支（nolf 时 lf_in / lf_bn / lf_ca 三个子模块都不创建）
+        if not self.nolf:
+            self.lf_in = nn.Conv2d(C, C, 5, padding=2, bias=False)
+            self.lf_bn = nn.BatchNorm2d(C)
+            self.lf_ca = ChannelAttention(C)
         # CTX 支
         self.ctx_conv = nn.Conv2d(C, C, 7, padding=3, bias=False)
         self.ctx_bn = nn.BatchNorm2d(C)
         self.ctx_gate = nn.Conv2d(C, C, 1)
         # 融合（唯一零初始化点）
-        self.fuse = nn.Conv2d(3 * C, C, 1)
+        self.fuse = nn.Conv2d((2 if self.nolf else 3) * C, C, 1)
         self.cbam = CBAM(C)
         nn.init.zeros_(self.fuse.weight)
         nn.init.zeros_(self.fuse.bias)
@@ -138,17 +148,16 @@ class DDBE(nn.Module):
         f = self.eca(x)
         if self.hf_op == 'plain':
             return self._forward_plain(x, f, band_gate)
-        if self.hf_op == 'lap':
-            # 高频基换成同一口径的拉普拉斯分解；LF 仍吃 Haar LL（只换高频支）
-            ll, details = laplacian_split_channels(f)
-            lh, hl, hh = details
-        elif self.hf_op == 'pyr':
-            # 正统拉普拉斯金字塔：三个真实尺度、保留符号（§1.12 的公平版拉普拉斯臂）
-            ll, details = laplacian_pyramid_channels(f)
-            lh, hl, hh = details
+        if self.full_res:
+            # lapf：全分辨率拉普拉斯幅值直接进 1×1 → 3×3 → BN → CA，尺寸不变，无上采样
+            hf = laplacian_full_channels(f)
+            hf = self.hf_ca(self.hf_bn(self.hf_conv(self.hf_in(hf))))
+            ll = None
         else:
             ll, lh, hl, hh = dwt_haar(f)
-        if self.hf_op == 'none':
+        if self.full_res:
+            pass
+        elif self.hf_op == 'none':
             # 控制臂：整条 HF 支置零（参数保留，参数量与 Haar 版逐位一致）
             hf = torch.zeros_like(f)
         else:
@@ -156,17 +165,24 @@ class DDBE(nn.Module):
             hf = torch.cat([lh, hl, hh], dim=1)
             hf = self.hf_up(self.hf_bn(self.hf_conv(self.hf_in(hf))))
             hf = self.hf_ca(hf)
-        # LF：近似子带双线性上采样
-        lf = self.lf_bn(self.lf_in(ll))
-        lf = F.interpolate(lf, scale_factor=2, mode="bilinear", align_corners=False)
-        lf = self.lf_ca(lf)
-        # 跨位置耦合（可选）：编码器同级 FGR 的谱门调制 HF/LF 两支（零参数）
-        hf, lf = self._band_gate(hf, lf, band_gate)
+        # LF：近似子带双线性上采样（nolf 时整条不跑，LL 也不参与融合）
+        lf = None
+        if not self.nolf:
+            lf = self.lf_bn(self.lf_in(ll))
+            lf = F.interpolate(lf, scale_factor=2, mode="bilinear", align_corners=False)
+            lf = self.lf_ca(lf)
+        # 跨位置耦合（可选）：编码器同级 FGR 的谱门调制 HF/LF 两支（零参数；nolf 时只用 HF 那一半）
+        if band_gate is not None:
+            w_hf, w_lf = band_gate.chunk(2, dim=1)
+            hf = hf * w_hf
+            if lf is not None:
+                lf = lf * w_lf
         # CTX：大核上下文 + 自门控
         ctx = self.ctx_bn(self.ctx_conv(f))
         ctx = ctx * torch.sigmoid(self.ctx_gate(ctx))
-        # 融合：初始 fuse=0 → 输出 = x（恒等起步）
-        return x + self.cbam(self.fuse(torch.cat([hf, lf, ctx], dim=1)))
+        # 融合：初始 fuse=0 → 输出 = x（恒等起步）；nolf 时只剩 HF / CTX 两支
+        parts = [hf, ctx] if lf is None else [hf, lf, ctx]
+        return x + self.cbam(self.fuse(torch.cat(parts, dim=1)))
 
     def _forward_plain(self, x, f, band_gate=None):
         """ddbectl 对照臂（2026-11-09 规划）：三支全部吃同一普通特征，不做任何频域分解。
@@ -179,11 +195,18 @@ class DDBE(nn.Module):
         （results.md §7(3) 的机制问题）。
         """
         hf = self.hf_ca(self.hf_bn(self.hf_conv(self.hf_in(torch.cat([f, f, f], dim=1)))))
-        lf = self.lf_ca(self.lf_bn(self.lf_in(f)))
-        hf, lf = self._band_gate(hf, lf, band_gate)
+        lf = None
+        if not self.nolf:
+            lf = self.lf_ca(self.lf_bn(self.lf_in(f)))
+        if band_gate is not None:
+            w_hf, w_lf = band_gate.chunk(2, dim=1)
+            hf = hf * w_hf
+            if lf is not None:
+                lf = lf * w_lf
         ctx = self.ctx_bn(self.ctx_conv(f))
         ctx = ctx * torch.sigmoid(self.ctx_gate(ctx))
-        return x + self.cbam(self.fuse(torch.cat([hf, lf, ctx], dim=1)))
+        parts = [hf, ctx] if lf is None else [hf, lf, ctx]
+        return x + self.cbam(self.fuse(torch.cat(parts, dim=1)))
 
 
 # ACAM 已于 2026-11-20 按用户要求整体移除（不参与任何实验臂）；

@@ -30,6 +30,7 @@ import torch.nn.functional as F
 from networks.asr import ASR
 from networks.ddbe import DDBE
 from networks.fgr import EFF, FGR
+from networks.fgr import FGRCross, FGRCrossV3
 from networks.sdf import SDFHead
 from networks.wavelet import build_edge_map
 
@@ -233,12 +234,13 @@ class UNet(nn.Module):
     """
 
     def __init__(self, in_channels=1, num_classes=2, edge_in=False, edge_op="wavelet",
-                 wavelet_basis="haar", ddbe_level=0, asr=False,
-                 ddbe_hf_op="haar", fgr=False, fgr_mode="whole", fgr_pos="dec",
-                 couple=False,
+                 ddbe_level=0, asr=False,
+                 ddbe_hf_op="haar", ddbe_nolf=False, fgr=False, fgr_mode="whole", fgr_pos="dec",
+                 couple=False, fgr_cross=False, fgr_cross_diff=False, fgr_band="split",
+                 fgr_v3=False, fgr_ctx="single", fgr_gate_m=True, fgr_residual=False,
                  eff=False, eff_mode="whole", eff_lfdiff=False, edge_branch=False,
                  edge_fuse="none", edge_gate="none", sdf="none", sdf_tau=12.0, ds=False,
-                 dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0):
+                 dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0, dec_wrmm_nolf=0):
         super(UNet, self).__init__()
         # couple：跨位置耦合——编码器四级 FGR 的逐通道谱门按分辨率投递到解码器
         # 同级 DDBE 的 HF/LF 两支（零参数接口，见 networks/ddbe.py 的 band_gate）。
@@ -252,8 +254,6 @@ class UNet(nn.Module):
         # edge_in：stem 多吃一张边缘图（与 TransUNet edge_in 同一算子、同一 λ=0 口径）
         self.edge_in = edge_in
         self.edge_op = edge_op
-        # wavelet_basis：小波基选择实验（只作用于 edge_op=wavelet/wavelet_lam）
-        self.wavelet_basis = wavelet_basis
         stem_in = in_channels + 1 if edge_in else in_channels
         # encoder：l1 stem（两层 3×3 + 残差块），l2-l4 各一个 DBB，l5 一个 BasicBlock
         self.l1_1 = nn.Sequential(
@@ -284,6 +284,8 @@ class UNet(nn.Module):
         dec_chs = (l4c, l3c, l2c, l1c)
         self.ddbe_modules = None
         self.fgr_modules = None
+        self.fgr_cross = False
+        self.fgr_v3 = False
         self.fgr_pos = fgr_pos
         self.eff_modules = None
         # 解码器 skip 汇合点的融合模块（ABF）：由 train.py 在权重初始化之后挂，
@@ -307,10 +309,12 @@ class UNet(nn.Module):
         # FGR 同理：fuse 零初始化、gate bias 2.0，挂载次序与 baseline（ddbe→fgr）一致。
         if ddbe_level:
             if ddbe_level == 4:
-                self.ddbe_modules = nn.ModuleList([DDBE(c, hf_op=ddbe_hf_op) for c in dec_chs])
+                self.ddbe_modules = nn.ModuleList(
+                    [DDBE(c, hf_op=ddbe_hf_op, nolf=ddbe_nolf) for c in dec_chs])
             else:
                 modules = [nn.Identity() for _ in dec_chs]
-                modules[ddbe_level - 1] = DDBE(dec_chs[ddbe_level - 1], hf_op=ddbe_hf_op)
+                modules[ddbe_level - 1] = DDBE(dec_chs[ddbe_level - 1], hf_op=ddbe_hf_op,
+                                               nolf=ddbe_nolf)
                 self.ddbe_modules = nn.ModuleList(modules)
         if fgr:
             # fgr_mode：whole = 单核改写 [hf,lf]（原 FGR）；band = 双零核并联分带（FBGR）
@@ -321,8 +325,24 @@ class UNet(nn.Module):
                 chs, sizes = dec_chs, (28, 56, 112, 224)
             else:
                 chs, sizes = (l1c, l2c, l3c, l4c), (224, 112, 56, 28)
-            self.fgr_modules = nn.ModuleList(
-                [FGR(c, s, s, mode=fgr_mode) for c, s in zip(chs, sizes)])
+            self.fgr_cross = bool(fgr_cross and fgr_pos == "dec")
+            self.fgr_v3 = bool(fgr_v3 and fgr_pos == "dec")
+            if self.fgr_v3:
+                # v3：替代式三源门控融合；ctx 取编码器更深层（single/agg）
+                self.fgr_modules = nn.ModuleList(
+                    [FGRCrossV3(c, d, s, s, gate_m=fgr_gate_m, ctx_mode=fgr_ctx,
+                                residual=fgr_residual)
+                     for c, d, s in zip(chs, (l5c, l4c, l3c, l2c), sizes)])
+            elif self.fgr_cross:
+                # FGR-Cross：hf 取 skip、lf 取上采样支（可选去掉两路公共成分），门与零核同 FGR
+                # require_skip=True：U-Net 四级都有跳连，缺 skip 即接线错误，直接抛错不兜底
+                self.fgr_modules = nn.ModuleList(
+                    [FGRCross(c, s, s, mode=fgr_mode, diff=fgr_cross_diff,
+                              require_skip=True, band=fgr_band)
+                     for c, s in zip(chs, sizes)])
+            else:
+                self.fgr_modules = nn.ModuleList(
+                    [FGR(c, s, s, mode=fgr_mode, band=fgr_band) for c, s in zip(chs, sizes)])
         if eff:
             # EFF：编码器跨尺度频率融合阶梯（自顶向下级联，见 fgr.py EFF）
             # eff_mode='band' / eff_lfdiff：EFF-v2 的两条独立改动（默认关 = 首版）
@@ -398,8 +418,10 @@ class UNet(nn.Module):
 
             def _blk(c):
                 if not full:
-                    return WRDM(c, c, wave_op=dec_wrmm_op, stride=1)
-                return nn.Sequential(WRDM(c, c, wave_op=dec_wrmm_op, stride=1), MLKM(c, c))
+                    return WRDM(c, c, wave_op=dec_wrmm_op, stride=1,
+                                use_lowfreq=not dec_wrmm_nolf)
+                return nn.Sequential(WRDM(c, c, wave_op=dec_wrmm_op, stride=1,
+                                          use_lowfreq=not dec_wrmm_nolf), MLKM(c, c))
 
             mods = [_blk(c) if i in levels else nn.Identity() for i, c in enumerate(dec_chs)]
             self.dec_wrmms = nn.ModuleList(mods)
@@ -459,15 +481,19 @@ class UNet(nn.Module):
             out = (self.ddbe_modules[level](out, band_gate=band_gate)
                    if band_gate is not None else self.ddbe_modules[level](out))
         if self.fgr_modules is not None and self.fgr_pos == "dec":
-            out = self.fgr_modules[level](out)
+            if self.fgr_v3:
+                out = self.fgr_modules[level](out, skip, self._v3_ctxs[level])
+            elif self.fgr_cross:
+                out = self.fgr_modules[level](out, skip=skip, up=up)
+            else:
+                out = self.fgr_modules[level](out)
         return out
 
     def forward(self, x):
         if x.dim() == 3:
             x = x.unsqueeze(1)
         if self.edge_in:
-            x = torch.cat([x, build_edge_map(x, self.edge_op,
-                                             basis=self.wavelet_basis)], dim=1)
+            x = torch.cat([x, build_edge_map(x, self.edge_op)], dim=1)
         x1 = self.l1_1(x)                    # 224²/64
         x1, g1 = self._enc_fgr(0, x1)
         x2 = self.l2_1(self.l1_2(x1))        # 112²/128
@@ -496,6 +522,13 @@ class UNet(nn.Module):
         # 耦合臂：解码器第 level 级（28²→224²）吃编码器同级 FGR 的谱门，级号按
         # 分辨率配对（解码 level0=28²/512 ← FGR idx3=28²/512，其余同理）。
         gates = (g1, g2, g3, g4)
+        if self.fgr_v3:
+            # ctx 自顶向下：level3←x2、level2←x3(+ctx3)、level1←x4(+ctx2)、level0←x5(+ctx1)
+            ctxs, prev = [None] * 4, None
+            for i, deep in ((3, x2), (2, x3), (1, x4), (0, x5)):
+                ctxs[i] = self.fgr_modules[i].make_ctx(deep, prev)
+                prev = ctxs[i]
+            self._v3_ctxs = ctxs
         d4 = self._decode(self._up(0, x5, skips[3]), skips[3], self.d4_1, 0, gates[3])
         if self.dec_wrmms is not None:
             d4 = self.dec_wrmms[0](d4)
@@ -617,20 +650,22 @@ class PlainUNet(nn.Module):
     脚本换宿主后仍是单变量对照：
         编码器 l1..l4 输出 → FGR（fgr_pos=enc 时）
         解码器四级输出     → DDBE → FGR（fgr_pos=dec 时）→ dec_wrmm(+MLKM)
-    不支持的开关（asr/eff/edge_in/edge_branch/sdf/ds/edge_fuse/edge_gate）直接
-    抛错，避免静默跑成另一个模型。
+    不支持的开关（asr/eff/edge_in/sdf/ds/edge_fuse/edge_gate）直接
+    抛错，避免静默跑成另一个模型；edge_branch 于 2026-11-24 补齐（对称边缘解码器）。
     """
 
     def __init__(self, in_channels=1, num_classes=2, base_channel=64,
-                 ddbe_level=0, ddbe_hf_op="haar",
-                 fgr=False, fgr_mode="whole", fgr_pos="dec", couple=False,
-                 dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0,
+                 ddbe_level=0, ddbe_hf_op="haar", ddbe_nolf=False,
+                fgr=False, fgr_mode="whole", fgr_pos="dec", couple=False,
+                 fgr_cross=False, fgr_cross_diff=False, fgr_band="split",
+                 fgr_v3=False, fgr_ctx="single", fgr_gate_m=True, fgr_residual=False,
+                 dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0, dec_wrmm_nolf=0,
                  asr=False, eff=False, edge_in=False, edge_branch=False,
                  edge_fuse="none", edge_gate="none", sdf="none", ds=False,
                  **_ignored):
         super().__init__()
         unsupported = {"asr": asr, "eff": eff, "edge_in": edge_in,
-                       "edge_branch": edge_branch, "sdf": sdf != "none", "ds": ds,
+                       "sdf": sdf != "none", "ds": ds,
                        "edge_fuse": edge_fuse != "none", "edge_gate": edge_gate != "none"}
         bad = [k for k, v in unsupported.items() if v]
         if bad:
@@ -659,24 +694,41 @@ class PlainUNet(nn.Module):
         dec_chs = (c3, c2, c1, c0)                 # 28²/512 → 224²/64
         self.ddbe_modules = None
         self.fgr_modules = None
+        self.fgr_cross = False
+        self.fgr_v3 = False
         self.fgr_pos = fgr_pos
         self.fgr_ddbe_couple = bool(couple)
         if couple and not (fgr and fgr_pos == "enc" and ddbe_level == 4):
             raise ValueError('couple=True 需要 fgr=True + fgr_pos="enc" + ddbe_level=4')
         if ddbe_level:
             if ddbe_level == 4:
-                self.ddbe_modules = nn.ModuleList([DDBE(c, hf_op=ddbe_hf_op) for c in dec_chs])
+                self.ddbe_modules = nn.ModuleList(
+                    [DDBE(c, hf_op=ddbe_hf_op, nolf=ddbe_nolf) for c in dec_chs])
             else:
                 mods = [nn.Identity() for _ in dec_chs]
-                mods[ddbe_level - 1] = DDBE(dec_chs[ddbe_level - 1], hf_op=ddbe_hf_op)
+                mods[ddbe_level - 1] = DDBE(dec_chs[ddbe_level - 1], hf_op=ddbe_hf_op,
+                                            nolf=ddbe_nolf)
                 self.ddbe_modules = nn.ModuleList(mods)
         if fgr:
             if fgr_pos == "dec":
                 chs, sizes = dec_chs, (28, 56, 112, 224)
             else:
                 chs, sizes = (c0, c1, c2, c3), (224, 112, 56, 28)
-            self.fgr_modules = nn.ModuleList(
-                [FGR(c, s, s, mode=fgr_mode) for c, s in zip(chs, sizes)])
+            self.fgr_cross = bool(fgr_cross and fgr_pos == "dec")
+            self.fgr_v3 = bool(fgr_v3 and fgr_pos == "dec")
+            if self.fgr_v3:
+                self.fgr_modules = nn.ModuleList(
+                    [FGRCrossV3(c, d, s, s, gate_m=fgr_gate_m, ctx_mode=fgr_ctx,
+                                residual=fgr_residual)
+                     for c, d, s in zip(chs, (c4, c3, c2, c1), sizes)])
+            elif self.fgr_cross:
+                self.fgr_modules = nn.ModuleList(
+                    [FGRCross(c, s, s, mode=fgr_mode, diff=fgr_cross_diff,
+                              require_skip=True, band=fgr_band)
+                     for c, s in zip(chs, sizes)])
+            else:
+                self.fgr_modules = nn.ModuleList(
+                    [FGR(c, s, s, mode=fgr_mode, band=fgr_band) for c, s in zip(chs, sizes)])
         self.dec_wrmm = int(dec_wrmm)
         self.dec_wrmms = None
         if self.dec_wrmm:
@@ -688,11 +740,27 @@ class PlainUNet(nn.Module):
 
             def _blk(c):
                 if not full:
-                    return WRDM(c, c, wave_op=dec_wrmm_op, stride=1)
-                return nn.Sequential(WRDM(c, c, wave_op=dec_wrmm_op, stride=1), MLKM(c, c))
+                    return WRDM(c, c, wave_op=dec_wrmm_op, stride=1,
+                                use_lowfreq=not dec_wrmm_nolf)
+                return nn.Sequential(WRDM(c, c, wave_op=dec_wrmm_op, stride=1,
+                                          use_lowfreq=not dec_wrmm_nolf), MLKM(c, c))
 
             self.dec_wrmms = nn.ModuleList(
                 [_blk(c) if i in levels else nn.Identity() for i, c in enumerate(dec_chs)])
+
+        # 边缘监督分支（2026-11-24）：与残差版同构——共享编码器 + 对称边缘解码器，
+        # 四级上采样块与主解码器逐层同尺寸同通道，末端 1×1 出 num_classes。
+        # 必须**最后**创建：否则随机数消耗顺序改变，同 seed 的基础权重不再与不挂载版本对齐。
+        self.edge_dec = None
+        self.edge_head = None
+        if edge_branch:
+            self.edge_dec = nn.ModuleList([
+                _PlainUp(c4, c3, c3),   # 14²/1024 → 28²/512
+                _PlainUp(c3, c2, c2),   # → 56²/256
+                _PlainUp(c2, c1, c1),   # → 112²/128
+                _PlainUp(c1, c0, c0),   # → 224²/64
+            ])
+            self.edge_head = nn.Conv2d(c0, num_classes, 1)
 
     def attach_edge_fusion(self, kind="abf", init_gamma=0.1):
         raise NotImplementedError('PlainUNet 不支持 --edge_fusion；请用 --unet_style res')
@@ -710,7 +778,12 @@ class PlainUNet(nn.Module):
             out = (self.ddbe_modules[level](out, band_gate=band_gate)
                    if band_gate is not None else self.ddbe_modules[level](out))
         if self.fgr_modules is not None and self.fgr_pos == "dec":
-            out = self.fgr_modules[level](out)
+            if self.fgr_v3:
+                out = self.fgr_modules[level](out, skip, self._v3_ctxs[level])
+            elif self.fgr_cross:
+                out = self.fgr_modules[level](out, skip=skip, up=up)
+            else:
+                out = self.fgr_modules[level](out)
         return out
 
     def forward(self, x):
@@ -726,6 +799,12 @@ class PlainUNet(nn.Module):
         if self.fgr_pos == "skip" and self.fgr_modules is not None:
             skips = tuple(m(s) for m, s in zip(self.fgr_modules, skips))
         gates = (g1, g2, g3, g4)
+        if self.fgr_v3:
+            ctxs, prev = [None] * 4, None
+            for i, deep in ((3, x2), (2, x3), (1, x4), (0, x5)):
+                ctxs[i] = self.fgr_modules[i].make_ctx(deep, prev)
+                prev = ctxs[i]
+            self._v3_ctxs = ctxs
 
         d4 = self._decode(x5, skips[3], self.d5_1, 0, gates[3])
         if self.dec_wrmms is not None:
@@ -739,7 +818,17 @@ class PlainUNet(nn.Module):
         d1 = self._decode(d2, skips[0], self.d2_1, 3, gates[0])
         if self.dec_wrmms is not None:
             d1 = self.dec_wrmms[3](d1)
-        return self.d1_2(d1)
+        out = self.d1_2(d1)
+        if self.edge_dec is None:
+            return out
+        # 边缘支：共用同一套编码器特征逐级上采样，只做形状/通道对齐，
+        # 不套 DDBE/FGR/WRMM（边缘支保持"对等但干净"，避免第二个变量）
+        e = self.edge_dec[0](x5, skips[3])
+        e = self.edge_dec[1](e, skips[2])
+        e = self.edge_dec[2](e, skips[1])
+        e = self.edge_dec[3](e, skips[0])
+        return {"out": out, "edge": self.edge_head(e)}
 
     def load_from(self, weights):
         return
+

@@ -85,6 +85,20 @@ if ($Live) {
                        ($_.CommandLine -match '--arch\s+baseline') -and
                        ($_.CommandLine -notmatch '--vit_layers\s+0')
                    })
+    # 2026-11-27：命令行里显式带 --allow_legacy_tu 的进程 = 用户已授权的完整 TransUNet 臂，
+    # 与静态检查同口径按「已授权豁免」单列，不判 error（否则 TU 队列一开跑，
+    # 其它队列的挂载前审计会一律 exit 1，属于把授权臂当事故）。豁免绝不静默。
+    $liveExempt = @($liveProcs | Where-Object { $_.CommandLine -match '--allow_legacy_tu' })
+    $liveProcs = @($liveProcs | Where-Object { $_.CommandLine -notmatch '--allow_legacy_tu' })
+    if ($liveExempt.Count -gt 0) {
+        Write-Host "以下存活进程命令行带 --allow_legacy_tu（用户已授权的完整 TransUNet 臂），按豁免处理："
+        foreach ($p in $liveExempt) {
+            $cmd = $p.CommandLine
+            if ($cmd.Length -gt 160) { $cmd = $cmd.Substring(0, 160) + "..." }
+            Write-Host ("  PID {0}  start {1}" -f $p.ProcessId, $p.CreationDate)
+            Write-Host ("    {0}" -f $cmd)
+        }
+    }
     if ($liveProcs.Count -eq 0) {
         Write-Host "无 python 进程使用完整 TransUNet 线（R50 + DecoderCup 的 --vit_layers 0 臂属默认宿主，放行）。"
     } else {

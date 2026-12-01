@@ -37,7 +37,6 @@ def build_model(args):
         from networks.unet import UNet
         return UNet(in_channels=1, num_classes=2,
                     edge_in=bool(args.edge_in), edge_op=args.edge_op,
-                    wavelet_basis=args.wavelet_basis,
                     ddbe_level=args.ddbe,
                     asr=bool(args.asr),
                     fgr=bool(args.fgr), fgr_mode=args.fgr_mode,
@@ -47,9 +46,6 @@ def build_model(args):
     if args.arch == "wmren":
         from networks.unet_wmren import UNetWMREN
         return UNetWMREN(in_channels=1, num_classes=2)
-    if args.arch == "xnet":
-        from networks.xnet import XNet
-        return XNet(in_channels=1, num_classes=2)
     if args.arch == "gobletnet":
         from networks.gobletnet import GobletNet
         return GobletNet(in_channels=1, num_classes=2, hf_lambda=args.hf_lambda)
@@ -97,7 +93,7 @@ def load_net(args, ckpt):
 
 
 def _primary_out(logits):
-    """与 trainer._primary_out 同口径：FDS 取 dict['out']，XNet 取元组首项。"""
+    """与 trainer._primary_out 同口径：FDS 取 dict['out']，双输出取元组首项。"""
     if isinstance(logits, dict):
         logits = logits["out"]
     if isinstance(logits, (tuple, list)):
@@ -229,15 +225,12 @@ def main():
     p.add_argument("--use_wavelet", type=int, default=0)
     p.add_argument("--edge_in", type=int, default=0)
     p.add_argument("--edge_op", default="wavelet",
-                   choices=["wavelet", "wavelet_lam", "energy", "sobel", "laplacian"],
+                   choices=["wavelet", "wavelet_lam"],
                    help="输入级边缘图算子，与 train.py 同义（仅 unet 可换）")
-    p.add_argument("--wavelet_basis", default="haar",
-                   choices=["haar", "db2", "db4", "sym4", "coif1", "bior1.5"],
-                   help="小波基，与训练时保持一致（仅 edge_op=wavelet/wavelet_lam）")
     p.add_argument("--fusion", default="none", choices=["none", "se", "cross"])
     p.add_argument("--heads", type=int, default=4)
     p.add_argument("--arch", default="baseline",
-                   choices=["baseline", "dual", "split", "unet", "xnet", "gobletnet", "wmren"])
+                   choices=["baseline", "dual", "split", "unet", "gobletnet", "wmren"])
     p.add_argument("--levels", default="1,2,3,4")
     p.add_argument("--fuse_op", default="auto",
                    choices=["auto", "window", "global", "gate", "concat", "deform", "aff", "frc", "frc_s"])

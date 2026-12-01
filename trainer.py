@@ -16,7 +16,7 @@ from tensorboardX import SummaryWriter
 from torch.nn.modules.loss import CrossEntropyLoss
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from utils import DiceLoss
+from utils import DiceLoss, open_summary_writer, makedirs_long
 from torchvision import transforms
 from metrics_carotid import original_grid_pair
 
@@ -52,6 +52,79 @@ def bce_dice_sum_parts(out, label):
     dice = (2.0 * inter + 1e-6) / (denom + 1e-6)
     l_dice = 1.0 - dice.mean()
     return l_bce + l_dice, l_bce, l_dice
+
+
+def rhdcvar_seg_loss_parts(out, label, w_in=0.65, w_far=0.07, iters=16, p=1.0, q=0.02):
+    """`--loss rhdcvar` 的算式（2026-11-29，供冒烟逐位校验）。
+
+    按距离轴分工：0~I 由 RHD 的 tail 剖面负责（d+ 在 I 处截断、窗口外梯度为 0），
+    >I 由 CVaR 负责（距离整体减 I 后 clamp 到 0，只用超出窗口的错误）。
+    返回 (total, l_ce, l_dice, l_in, l_far)。
+    """
+    from utils import regional_hd_loss, cvar_distance_tail_loss
+    l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+    l_in = regional_hd_loss(out, label, term='sym', iters=int(iters),
+                            profile='tail', p=float(p))
+    l_far = cvar_distance_tail_loss(out, label, q=float(q), d_offset=float(iters))
+    return l_main + w_in * l_in + w_far * l_far, l_ce, l_dice, l_in, l_far
+
+
+def cvartail_seg_loss_parts(out, label, base='ce_dice', tl_w=0.1, tl_q=0.1,
+                            tl_area_w=0.05, ce_loss=None, dice_loss=None):
+    """`--loss cvartail` 的算式（2026-11-29 抽出，供冒烟脚本逐位校验）。
+
+    base='ce_dice'      → 0.5CE + 0.5Dice + A·area + w·CVaR（历史 200ep 口径，逐位不变）
+    base='bce_dice_sum' → A0 基线（BCEWithLogits + soft Dice 各 1.0）+ A·area + w·CVaR
+    两种基础项之间只差基础项本身，保证「A0 基线 → +cvartail」是单变量
+    （与 `--rhd_base` / `--bl_base` 同一套处理方式）。
+
+    CVaR 项本身仍按 q 取 top-k：k = round(H·W·q)，逐切片取 e 最大的 k 个像素取均值，
+    q=0.1 时 k≈5018/切片，q 越小越接近「只罚最远那批」。
+    """
+    from utils import cvar_distance_tail_loss, area_consistency_loss
+    if base == 'bce_dice_sum':
+        l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+    else:
+        l_ce = ce_loss(out, label[:].long())
+        l_dice = dice_loss(out, label, softmax=True)
+        l_main = 0.5 * l_ce + 0.5 * l_dice
+    l_cvar = cvar_distance_tail_loss(out, label, q=tl_q)
+    return (l_main + tl_area_w * area_consistency_loss(out, label) + tl_w * l_cvar,
+            l_ce, l_dice, l_cvar)
+
+
+def boundary_seg_loss_parts(out, label, base, boundary, bl_w, ce_loss, dice_loss):
+    """`--loss boundary` 的算式（2026-11-27 抽出，供冒烟脚本逐位校验）。
+
+    base='ce_dice'      → 0.5CE + 0.5Dice（历史 200ep 口径）
+    base='bce_dice_sum' → A0 基线（BCEWithLogits + soft Dice 各 1.0）
+    两种基础项都只加 bl_w·Boundary，保证「A0 基线 → +Boundary」是单变量。
+    """
+    if base == 'bce_dice_sum':
+        l_main, l_ce, _ = bce_dice_sum_parts(out, label)
+    else:
+        l_ce = ce_loss(out, label[:].long())
+        l_main = 0.5 * l_ce + 0.5 * dice_loss(out, label, softmax=True)
+    return l_main + bl_w * boundary(out, label), l_ce
+
+
+def boundary_weight_at(epoch, max_epoch, sched='const', w0=0.0, w1=5.0,
+                       start=0.0, frac=0.7):
+    """Boundary 项的动态权重 w_B(t)（2026-11-27，导师要求「起始小、末段大」）。
+
+    sched='const'  → 恒定 w1（历史口径，逐位不变）
+    sched='linear' → 从 start 起、在 frac 比例的 epoch 内 w0→w1 线性升，之后保持 w1
+    sched='cosine' → 同上但用 0.5(1−cos πu) 的余弦形状
+    epoch 与 max_epoch 都用 0 起的编号；u = clip((t−start)/frac, 0, 1)。
+    """
+    if sched == 'const':
+        return float(w1)
+    t = float(epoch) / max(1.0, float(max_epoch) - 1.0)
+    u = (t - float(start)) / max(1e-6, float(frac))
+    u = min(1.0, max(0.0, u))
+    if sched == 'cosine':
+        u = 0.5 * (1.0 - math.cos(math.pi * u))
+    return float(w0) + (float(w1) - float(w0)) * u
 
 
 def _edge_target(label, k=3):
@@ -248,6 +321,107 @@ class UncertaintyWeightedCEDice(nn.Module):
         return loss, l_ce
 
 
+# ---------------------------------------------------------------------------
+# 冻结档（2026-11-29）：训练阶段协议 —— 决定「谁承担梯度」，前向图一个字不改。
+# 背景：主损失对四级改写项的梯度份额实测约 24 个百分点，其余被已饱和的语义
+# 通路吃掉；ROST（Rewriter-Only Staged Training）就是把梯度集中到改写器。
+# 分类只看参数名前缀，两个宿主各一套。**新增宿主必须在这里登记**，否则散落的
+# 参数会落进 'other' 并被冻结（保守默认：宁可不训，也不要静默多训）。
+_FREEZE_PREFIX = {
+    'plain_unet': {
+        'rewrite': ('fgr_modules.',),
+        'enc':     ('l1_1.', 'l1_2.', 'l2_1.', 'l3_1.', 'l4_1.'),
+        'dec':     ('d5_1.', 'd4_1.', 'd3_1.', 'd2_1.'),
+        'head':    ('d1_2.',),
+    },
+    'r50': {
+        # rewrite 必须排在 dec 之前：decoder.fgr_all.* 同时命中 'decoder.'，
+        # 一旦 dec 先匹配，改写器会被算进解码器组，spec=fgr 就没有可训练参数
+        'rewrite': ('decoder.fgr_all.',),
+        'enc':     ('transformer.',),
+        'dec':     ('decoder.',),
+        'head':    ('segmentation_head.',),
+    },
+}
+
+# 档位 = 可训练组；未列出的组一律冻结。dec 组在 R50 上含 fgr_all，
+# 所以 rewrite 必须先匹配（_freeze_group 按 dict 顺序，rewrite 在 dec 之前）。
+_FREEZE_SPECS = {
+    'fgr':      ('rewrite',),
+    'fgr_head': ('rewrite', 'head'),
+    'fgr_dec':  ('rewrite', 'dec', 'head'),
+    'fgr_enc':  ('rewrite', 'enc'),
+    'dec':      ('dec', 'head'),
+}
+
+
+def _freeze_host(model):
+    names = [n for n, _ in model.named_parameters()]
+    if any(n.startswith('decoder.fgr_all.') for n in names):
+        return 'r50'
+    if any(n.startswith('fgr_modules.') for n in names):
+        return 'plain_unet'
+    if any(n.startswith('transformer.') for n in names):
+        return 'r50'
+    raise RuntimeError('冻结档不认识这个宿主：前几条参数名 = %s' % names[:3])
+
+
+def _freeze_group(name, prefix_map):
+    for grp, prefixes in prefix_map.items():
+        if name.startswith(prefixes):
+            return grp
+    return 'other'
+
+
+def apply_freeze(model, spec):
+    """按档位设置 requires_grad，打印各组参数量与实际可训练比例。"""
+    if spec not in _FREEZE_SPECS:
+        raise ValueError('未知冻结档 %r，可选 %s' % (spec, sorted(_FREEZE_SPECS)))
+    host = _freeze_host(model)
+    prefix_map = _FREEZE_PREFIX[host]
+    train_groups = set(_FREEZE_SPECS[spec])
+    stats, trainable = {}, 0
+    other_names = []
+    for n, p in model.named_parameters():
+        grp = _freeze_group(n, prefix_map)
+        if grp == 'other':
+            other_names.append(n)
+        p.requires_grad_(grp in train_groups)
+        stats[grp] = stats.get(grp, 0) + p.numel()
+        if p.requires_grad:
+            trainable += p.numel()
+    total = sum(stats.values())
+    print('[freeze] host=%s spec=%s 组统计(参数个数)=%s' % (host, spec, stats))
+    print('[freeze] 可训练 %d / 全模型 %d = %.2f%%'
+          % (trainable, total, 100.0 * trainable / max(total, 1)))
+    if other_names:
+        print('[freeze] 警告：%d 个参数没被分类（会被冻结），前几条 = %s'
+              % (len(other_names), other_names[:3]))
+    if trainable == 0:
+        raise RuntimeError('[freeze] 该档位没有可训练参数，检查前缀表')
+    model._freeze_active = True
+    return stats, trainable
+
+
+def sync_frozen_eval(model):
+    """把「整棵子树都已冻结」的叶子模块切到 eval，冻结 BN 的 running stats。
+
+    必须在每次 model.train() 之后调用：BN 统计量只在 forward 且 training=True
+    时更新，所以一次 blanket train() 就会把冻结的 BN 拉回可更新状态。
+    """
+    for m in model.modules():
+        ps = list(m.parameters(recurse=False))
+        if ps and not any(p.requires_grad for p in ps):
+            m.eval()
+
+
+def train_mode(model):
+    """训练态入口：train() 之后按冻结表修正 eval，替代裸 model.train()。"""
+    model.train()
+    if getattr(model, '_freeze_active', False):
+        sync_frozen_eval(model)
+
+
 @torch.no_grad()
 def _eval_test(model, testloader, root_path):
     """在测试集上逐样本计算四项指标，返回 (records, summary)"""
@@ -263,7 +437,7 @@ def _eval_test(model, testloader, root_path):
         record['case'] = batch['case'][0]
         records.append(record)
     if was_training:
-        model.train()
+        train_mode(model)
     return records, summarize(records)
 
 
@@ -313,7 +487,6 @@ def trainer_synapse(args, model, snapshot_path):
                                         % weight_file)
         db_train = CarotidDataset(root=args.root_path, list_file=os.path.join(split_dir, "train.txt"),
                                   split="train", img_size=args.img_size,
-                                  use_wavelet=bool(args.use_wavelet),
                                   gamma_aug=bool(getattr(args, 'gamma_aug', 0)),
                                   weight_file=weight_file,
                                   edge_mode=edge_mode,
@@ -321,7 +494,7 @@ def trainer_synapse(args, model, snapshot_path):
                                   a0_proto=bool(getattr(args, 'a0_prep', 0)))
         test_set = CarotidDataset(root=args.root_path, list_file=os.path.join(split_dir, "test.txt"),
                                   split="test", img_size=args.img_size,
-                                  use_wavelet=bool(args.use_wavelet), edge_mode=edge_mode,
+                                  edge_mode=edge_mode,
                                   align_proto=bool(getattr(args, 'align_proto', 0)),
                                   a0_proto=bool(getattr(args, 'a0_prep', 0)))
         testloader = DataLoader(test_set, batch_size=1, shuffle=False, num_workers=args.num_workers,
@@ -342,7 +515,7 @@ def trainer_synapse(args, model, snapshot_path):
             val_set = CarotidDataset(root=args.root_path, list_file=val_list,
                                      split="val", img_size=args.img_size,
                                      augment=False,
-                                     use_wavelet=bool(args.use_wavelet), edge_mode=edge_mode,
+                                     edge_mode=edge_mode,
                                      align_proto=bool(getattr(args, 'align_proto', 0)),
                                      a0_proto=bool(getattr(args, 'a0_prep', 0)))
             # 2026-11-21：val 每 epoch 都跑一次，原来每次迭代都要 spawn 一个新 worker、
@@ -366,12 +539,29 @@ def trainer_synapse(args, model, snapshot_path):
                              worker_init_fn=functools.partial(_worker_init, seed=args.seed))
     if args.n_gpu > 1:
         model = nn.DataParallel(model)
-    model.train()
+    train_mode(model)
+    # 冻结档：可训练参数进优化器，lr 走 --freeze_lr（只训小模块时用大学习率）
+    freeze_spec = str(getattr(args, 'freeze', 'none') or 'none')
+    if freeze_spec != 'none':
+        base_lr = float(getattr(args, 'freeze_lr', 1e-3))
+        cur = [n for n, p in model.named_parameters() if p.requires_grad]
+        logging.info('[freeze] spec=%s 生效：base_lr=%.1e，可训练张量 %d 个'
+                     % (freeze_spec, base_lr, len(cur)))
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
     ce_loss = CrossEntropyLoss()
     dice_loss = DiceLoss(num_classes)
     use_domain_loss = bool(getattr(args, 'domain_loss', 0))
     loss_name = getattr(args, 'loss', 'ce_dice')
     aux_loss = None
+    # 距离项（2026-11-24）：边缘头 -edge_dist_mode，主头 -main_bl_w；默认全关 = 历史口径
+    edge_dist_mode = str(getattr(args, 'edge_dist_mode', 'none') or 'none')
+    edge_dist_w = float(getattr(args, 'edge_dist_w', 0.0))
+    edge_dist_sigma = float(getattr(args, 'edge_dist_sigma', 2.0))
+    main_bl_w = float(getattr(args, 'main_bl_w', 0.0))
+    main_bl = None
+    if main_bl_w > 0:
+        from utils import BoundaryLoss
+        main_bl = BoundaryLoss()
     if use_domain_loss:
         from utils import BoundaryWeightedCELoss, area_consistency_loss, far_fp_loss
         ce_bw = BoundaryWeightedCELoss(lam=float(getattr(args, 'dl_lambda', 3.0)),
@@ -414,12 +604,21 @@ def trainer_synapse(args, model, snapshot_path):
         from utils import BoundaryLoss
         boundary = BoundaryLoss()
         bl_w = float(getattr(args, 'bl_w', 5.0))
+        bl_base = str(getattr(args, 'bl_base', 'ce_dice'))
+        # 2026-11-27 动态权重（导师要求：起始小、末段大）
+        bl_state = {
+            'w': bl_w,
+            'sched': str(getattr(args, 'bl_sched', 'const')),
+            'w0': float(getattr(args, 'bl_w0', 0.0)),
+            'w1': float(getattr(args, 'bl_w1', bl_w)),
+            'start': float(getattr(args, 'bl_ramp_start', 0.0)),
+            'frac': float(getattr(args, 'bl_ramp_frac', 0.7)),
+        }
 
         def seg_loss(out, label):
-            """0.5·CE + 0.5·Dice + bl_w·Boundary（Kervadec 距离图加权，权重按初始量级标定）。"""
-            l_ce = ce_loss(out, label[:].long())
-            return (0.5 * l_ce + 0.5 * dice_loss(out, label, softmax=True)
-                    + bl_w * boundary(out, label)), l_ce
+            """基础项（ce_dice / bce_dice_sum）+ w_B(t)·Boundary（Kervadec 距离图加权）。"""
+            return boundary_seg_loss_parts(out, label, bl_base, boundary, bl_state['w'],
+                                           ce_loss, dice_loss)
     elif loss_name == 'farfp':
         from utils import far_fp_loss
         far_w = float(getattr(args, 'far_w', 0.1))
@@ -431,21 +630,21 @@ def trainer_synapse(args, model, snapshot_path):
             return (0.5 * l_ce + 0.5 * dice_loss(out, label, softmax=True)
                     + far_w * far_fp_loss(out, label, margin=far_margin)), l_ce
     elif loss_name == 'cvartail':
-        from utils import cvar_distance_tail_loss, area_consistency_loss
         tl_w = float(getattr(args, 'tl_w', 0.1))
         tl_q = float(getattr(args, 'tl_q', 0.1))
         tl_area_w = float(getattr(args, 'tl_area_w', 0.05))
+        # 基础项口径（2026-11-29）：ce_dice = 历史 0.5CE+0.5Dice；
+        # bce_dice_sum = A0 口径（BCE+Dice 各 1.0），用于「A0 基线 → +cvartail」单变量对照
+        tl_base = getattr(args, 'tl_base', 'ce_dice')
 
         def seg_loss(out, label):
-            """距离尾部 + 面积一致性：0.5CE+0.5Dice + 面积项 + CVaR_q(距离加权不一致)。"""
-            l_ce = ce_loss(out, label[:].long())
-            l_dice = dice_loss(out, label, softmax=True)
-            l_cvar = cvar_distance_tail_loss(out, label, q=tl_q)
+            """距离尾部 + 面积一致性：基础项 + 面积项 + CVaR_q(距离加权不一致)。"""
+            total, l_ce, l_dice, l_cvar = cvartail_seg_loss_parts(
+                out, label, base=tl_base, tl_w=tl_w, tl_q=tl_q,
+                tl_area_w=tl_area_w, ce_loss=ce_loss, dice_loss=dice_loss)
             # 分项打点（与 rhd 同口径）：尾部项随训练衰减多少，是判断剂量够不够的直接证据
             seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_cvar.detach())
-            return (0.5 * l_ce + 0.5 * l_dice
-                    + tl_area_w * area_consistency_loss(out, label)
-                    + tl_w * l_cvar), l_ce
+            return total, l_ce
         seg_loss.parts = None
     elif loss_name == 'rhd':
         # #82 区域 Hausdorff 距离损失（官方实现 lisaGUZZI/HD-Loss 的 LAHsymLoss 2D 版）
@@ -454,8 +653,49 @@ def trainer_synapse(args, model, snapshot_path):
         rhd_w = float(getattr(args, 'rhd_w', 0.5))
         rhd_iters = int(getattr(args, 'rhd_iters', 6))
         rhd_alpha = float(getattr(args, 'rhd_alpha', 150.0))
+        # 2026-11-30 权重时程（用户要求「起始小、末段大」）：复用 boundary 的同一套曲线，
+        # 每 epoch 更新一次，闭包里的 seg_loss 直接读到 rhd_state['w']。
+        rhd_state = {
+            'w': rhd_w,
+            'sched': str(getattr(args, 'rhd_sched', 'const')),
+            'w0': float(getattr(args, 'rhd_w0', 0.0)),
+            'w1': (rhd_w if float(getattr(args, 'rhd_w1', -1.0)) < 0
+                   else float(args.rhd_w1)),
+            'start': float(getattr(args, 'rhd_ramp_start', 0.0)),
+            'frac': float(getattr(args, 'rhd_ramp_frac', 0.7)),
+        }
         # 基础项口径：ce_dice（历史 0.5CE+0.5Dice）/ bce_dice_sum（A0，2026-11-21 起）
         rhd_base = getattr(args, 'rhd_base', 'ce_dice')
+        # 门控加权（2026-11-25）：掩码取自 FGR 的门控高频响应（networks/fgr.py 的
+        # last_gated_hf），形状 (B,1,H,W)，逐图按最大值归一后在 [0,1]，w = 1 + gamma·m
+        rhd_gate = int(getattr(args, 'rhd_gate', 0))
+        rhd_gamma = float(getattr(args, 'rhd_gate_gamma', 1.0))
+        fgr0 = None
+        if rhd_gate:
+            def _find_fgr_mask_module(net):
+                mods = getattr(net, 'fgr_modules', None)
+                if mods is None:
+                    mods = getattr(getattr(net, 'decoder', None), 'fgr_all', None)
+                return mods
+            mods = _find_fgr_mask_module(model)
+            if not mods:
+                raise RuntimeError('--rhd_gate 需要模型带 FGR（--fgr 1），当前网络没有 fgr 模块')
+            for m in mods:
+                m.export_hf = True
+            # 取分辨率最高的一级（PlainUNet 的 fgr_modules 是深→浅排列：28² … 224²）。
+            # 用最浅一级拿 224² 的门控高频图，掩码才有空间细节；低层 28² 上采样太粗。
+            fgr0 = max(mods, key=lambda m: int(m.dct_base.shape[-1]))
+
+        def _gate_map(out):
+            if fgr0 is None:
+                return None
+            m = getattr(fgr0, 'last_gated_hf', None)
+            if m is None:
+                return None
+            if m.shape[-2:] != out.shape[-2:]:
+                m = torch.nn.functional.interpolate(m, size=out.shape[-2:],
+                                                    mode='bilinear', align_corners=False)
+            return m / (m.amax(dim=(2, 3), keepdim=True) + 1e-6)
 
         def seg_loss(out, label):
             """基础项 + rhd_w·区域 HD 项（两侧距离剖面按各自质量归一）。"""
@@ -466,9 +706,61 @@ def trainer_synapse(args, model, snapshot_path):
                 l_dice = dice_loss(out, label, softmax=True)
                 l_main = 0.5 * l_ce + 0.5 * l_dice
             l_rhd = regional_hd_loss(out, label, term=rhd_term, iters=rhd_iters,
-                                     alpha=rhd_alpha)
+                                     alpha=rhd_alpha,
+                                     gate_map=_gate_map(out),
+                                     gate_gamma=(rhd_gamma if rhd_gate else 0.0),
+                                     profile=getattr(args, 'rhd_profile', 'mean'),
+                                     p=float(getattr(args, 'rhd_p', 4.0)),
+                                     topk=int(getattr(args, 'rhd_topk', 64)),
+                                     topk_tau=float(getattr(args, 'rhd_topk_tau', 0.5)),
+                                     topk_scale=float(getattr(args, 'rhd_topk_scale', 16.0)),
+                                     topk_shape=str(getattr(args, 'rhd_topk_shape', 'linear')),
+                                     topk_cap=float(getattr(args, 'rhd_topk_cap', 32.0)))
             seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_rhd.detach())
-            return (l_main + rhd_w * l_rhd), l_ce
+            return (l_main + rhd_state['w'] * l_rhd), l_ce
+        seg_loss.parts = None
+    elif loss_name == 'rhdcvar':
+        # 2026-11-29：按「距离轴」分工的 RHD × CVaR 融合。
+        #   0 ~ I 像素  → RHD tail 剖面（p 次根聚合，两侧按误差区质量归一）
+        #   > I 像素    → CVaR_d_offset（只保留超出窗口的错误，q 取小值）
+        # 两项像素集合不相交：RHD 的 d+ 在 I 处截断（窗口外恒为 I、梯度为 0），
+        # CVaR 项用 (D - I)_+ 把窗口内的错误整体压成 0，所以同一像素不会被两次计权。
+        hyb_w_in = float(getattr(args, 'hyb_w_in', 0.65))
+        hyb_w_far = float(getattr(args, 'hyb_w_far', 0.07))
+        hyb_iters = int(getattr(args, 'hyb_iters', 16))
+        hyb_p = float(getattr(args, 'hyb_p', 1.0))
+        hyb_q = float(getattr(args, 'hyb_q', 0.02))
+
+        def seg_loss(out, label):
+            total, l_ce, l_dice, l_in, l_far = rhdcvar_seg_loss_parts(
+                out, label, w_in=hyb_w_in, w_far=hyb_w_far,
+                iters=hyb_iters, p=hyb_p, q=hyb_q)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(),
+                              l_in.detach(), l_far.detach())
+            return total, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'mom':
+        # 2026-11-27：全局形状矩匹配（面积/质心/二阶矩），作用面与 DDBE 不重叠
+        from utils import moment_shape_loss
+        mom_w = float(getattr(args, 'mom_w', 1.0))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_mom = moment_shape_loss(out, label)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_mom.detach())
+            return l_main + mom_w * l_mom, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'bdice':
+        # 2026-11-27：容差带边界 Dice（boundary-IoU 软版），只罚轮廓带内、不碰远处
+        from utils import band_dice_loss
+        bd_w = float(getattr(args, 'bdice_w', 0.5))
+        bd_tau = int(getattr(args, 'bdice_tau', 2))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_bd = band_dice_loss(out, label, tau=bd_tau)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_bd.detach())
+            return l_main + bd_w * l_bd, l_ce
         seg_loss.parts = None
     elif loss_name == 'bndsoft':
         from utils import boundary_soft_ce
@@ -548,20 +840,21 @@ def trainer_synapse(args, model, snapshot_path):
     # adamw = BDFR-Net 论文口径（AdamW，lr/wd 由命令行给，恒定 lr，论文未给调度）
     optim_name = getattr(args, 'optim', 'sgd')
     if optim_name == 'adamw':
-        params = list(model.parameters()) + (list(aux_loss.parameters()) if aux_loss is not None else [])
+        params = trainable_params + (list(aux_loss.parameters()) if aux_loss is not None else [])
         # wd 由 --wd 给（对齐口径要求 0；历史 BDFR 臂是 1e-4）
         optimizer = optim.AdamW(params, lr=base_lr, weight_decay=float(getattr(args, 'wd', 0.0)))
     elif optim_name == 'adam':
         # FDFUNet 论文口径：Adam，lr 由命令行给（1e-4），无 weight decay
-        adam_params = list(model.parameters()) + (list(aux_loss.parameters()) if aux_loss is not None else [])
+        adam_params = trainable_params + (list(aux_loss.parameters()) if aux_loss is not None else [])
         optimizer = optim.Adam(adam_params, lr=base_lr, weight_decay=0)
     elif aux_loss is not None:
         # 损失侧的可学习参数（log σ² 或 Su 的 1×1 头）也要进优化器
-        optimizer = optim.SGD(list(model.parameters()) + list(aux_loss.parameters()),
+        optimizer = optim.SGD(trainable_params + list(aux_loss.parameters()),
                               lr=base_lr, momentum=0.9, weight_decay=0.0001)
     else:
-        optimizer = optim.SGD(model.parameters(), lr=base_lr, momentum=0.9, weight_decay=0.0001)
-    writer = SummaryWriter(snapshot_path + '/log')
+        optimizer = optim.SGD(trainable_params, lr=base_lr, momentum=0.9, weight_decay=0.0001)
+    # 张量板走统一入口：目录过长/无权限/磁盘满都不会打断训练（最差退化为不记录）
+    writer = open_summary_writer(os.path.join(snapshot_path, 'log'))
     iter_num = 0
     max_epoch = args.max_epochs
     grad_accum = max(1, getattr(args, 'grad_accum', 1))
@@ -586,6 +879,19 @@ def trainer_synapse(args, model, snapshot_path):
     nan_streak = 0
     iterator = tqdm(range(max_epoch), ncols=70)
     for epoch_num in iterator:
+        # Boundary 动态权重（2026-11-27）：每 epoch 更新一次，闭包里的 seg_loss 直接读到
+        if loss_name == 'boundary' and bl_state['sched'] != 'const':
+            bl_state['w'] = boundary_weight_at(epoch_num, max_epoch, bl_state['sched'],
+                                               bl_state['w0'], bl_state['w1'],
+                                               bl_state['start'], bl_state['frac'])
+            logging.info('epoch %d boundary weight w_B=%.4f' % (epoch_num + 1, bl_state['w']))
+        # RHD 动态权重（2026-11-30）：同一条曲线，早期误差本身就大、"最远 k 个"没有意义，
+        # 末段区域已基本正确时尾部项才有信息量，故支持起始小、末段大。
+        if loss_name == 'rhd' and rhd_state['sched'] != 'const':
+            rhd_state['w'] = boundary_weight_at(epoch_num, max_epoch, rhd_state['sched'],
+                                                rhd_state['w0'], rhd_state['w1'],
+                                                rhd_state['start'], rhd_state['frac'])
+            logging.info('epoch %d rhd weight w_R=%.5f' % (epoch_num + 1, rhd_state['w']))
         optimizer.zero_grad()
         for i_batch, sampled_batch in enumerate(trainloader):
             image_batch, label_batch = sampled_batch['image'], sampled_batch['label']
@@ -598,6 +904,8 @@ def trainer_synapse(args, model, snapshot_path):
             edge_logits = None
             sdf_map = None
             l_edge = None
+            l_edge_dist = None
+            l_main_bl = None
             l_sdf = None
             l_ds = None
             if isinstance(outputs, dict):
@@ -625,6 +933,29 @@ def trainer_synapse(args, model, snapshot_path):
                 loss, loss_ce = aux_loss(outputs, label_batch, maps)
             else:
                 loss, loss_ce = seg_loss(outputs, label_batch)
+            # 2026-11-28：三项「文献族」附加损失（Poly-1 / 软周长 / 边缘梯度对齐）。
+            # 全部挂在主损失之外，默认权重 0；只读 logits/label/image，不改主损失结构。
+            l_add = None
+            poly_eps = float(getattr(args, 'poly_eps', 0.0))
+            perim_w = float(getattr(args, 'perim_w', 0.0))
+            eg_w = float(getattr(args, 'edge_grad_w', 0.0))
+            if (poly_eps > 0 or perim_w > 0 or eg_w > 0) and torch.is_tensor(logits_main):
+                from utils import (poly1_term, perimeter_match_loss,
+                                   edge_gradient_align_loss)
+                l_add = torch.zeros((), device=logits_main.device)
+                if poly_eps > 0:
+                    l_add = l_add + poly_eps * poly1_term(logits_main, label_batch)
+                if perim_w > 0:
+                    l_add = l_add + perim_w * perimeter_match_loss(logits_main, label_batch)
+                if eg_w > 0:
+                    l_add = l_add + eg_w * edge_gradient_align_loss(
+                        logits_main, image_batch,
+                        smooth=int(getattr(args, 'edge_grad_smooth', 1)))
+                loss = loss + l_add
+            if main_bl is not None:
+                # 主头距离项：Kervadec 边界损失（GT 有符号距离图加权）
+                l_main_bl = main_bl(outputs, label_batch)
+                loss = loss + main_bl_w * l_main_bl
             if aux:
                 hw = label_batch.shape[-2:]
                 l_ds = torch.zeros((), device=label_batch.device)
@@ -648,6 +979,19 @@ def trainer_synapse(args, model, snapshot_path):
                 if edge_t.dim() == 4 and edge_t.shape[1] == 1:
                     edge_t = edge_t[:, 0]
                 l_edge, _ = seg_loss(edge_logits, edge_t)
+                if edge_dist_mode == 'dtw':
+                    # 距离加权 CE：CE 项按到 GT 曲线的距离加权，Dice 仍用硬标签
+                    from utils import edge_distance_weighted_ce
+                    l_edge_dist = edge_distance_weighted_ce(edge_logits, edge_t,
+                                                            sigma=edge_dist_sigma)
+                    l_edge = (0.5 * l_edge_dist
+                              + 0.5 * dice_loss(edge_logits, edge_t, softmax=True))
+                elif edge_dist_mode == 'dtpen':
+                    # 保留 CE+Dice，另加"预测边缘质量离 GT 曲线多远"的距离惩罚
+                    from utils import edge_distance_penalty
+                    l_edge_dist = edge_distance_penalty(edge_logits, edge_t,
+                                                        sigma=edge_dist_sigma)
+                    l_edge = l_edge + edge_dist_w * l_edge_dist
                 loss = loss + float(getattr(args, 'edge_branch_w', 1.0)) * l_edge
             if sdf_map is not None:
                 # 连续界面表示：只在 |d| < tau 的窄带内监督距离场（tanh 饱和之外无梯度），
@@ -738,6 +1082,10 @@ def trainer_synapse(args, model, snapshot_path):
             writer.add_scalar('info/loss_ce', loss_ce, iter_num)
             if l_edge is not None:
                 writer.add_scalar('info/loss_edge', l_edge, iter_num)
+            if l_edge_dist is not None:
+                writer.add_scalar('info/loss_edge_dist', l_edge_dist, iter_num)
+            if l_main_bl is not None:
+                writer.add_scalar('info/loss_main_bl', l_main_bl, iter_num)
             if l_sdf is not None:
                 writer.add_scalar('info/loss_sdf', l_sdf, iter_num)
             if l_ds is not None:
@@ -745,19 +1093,29 @@ def trainer_synapse(args, model, snapshot_path):
             if cons_state['l_cons'] is not None:
                 writer.add_scalar('info/loss_cons', cons_state['l_cons'], iter_num)
             rhd_parts = getattr(seg_loss, 'parts', None)
-            has_parts = loss_name in ('rhd', 'cvartail') and rhd_parts is not None
+            has_parts = loss_name in ('rhd', 'cvartail', 'mom', 'bdice', 'rhdcvar') and rhd_parts is not None
             if has_parts:
                 writer.add_scalar('info/loss_%s' % loss_name, rhd_parts[2], iter_num)
-            parts_str = '' if not has_parts else (
-                ', %s_ce %.4f, %s_dice %.4f, %s_term %.4f'
-                % (loss_name, rhd_parts[0].item(), loss_name, rhd_parts[1].item(),
-                   loss_name, rhd_parts[2].item()))
+                if len(rhd_parts) > 3:
+                    writer.add_scalar('info/loss_%s_far' % loss_name, rhd_parts[3], iter_num)
+            if has_parts and len(rhd_parts) > 3:
+                parts_str = (', rhs_ce %.4f, rhs_dice %.4f, rhs_in %.4f, rhs_far %.4f'
+                             % (rhd_parts[0].item(), rhd_parts[1].item(),
+                                rhd_parts[2].item(), rhd_parts[3].item()))
+            else:
+                parts_str = '' if not has_parts else (
+                    ', %s_ce %.4f, %s_dice %.4f, %s_term %.4f'
+                    % (loss_name, rhd_parts[0].item(), loss_name, rhd_parts[1].item(),
+                       loss_name, rhd_parts[2].item()))
 
-            logging.info('iteration %d : loss : %f, loss_ce: %f%s%s%s%s%s' % (
+            logging.info('iteration %d : loss : %f, loss_ce: %f%s%s%s%s%s%s%s%s' % (
                 iter_num, loss.item(), loss_ce.item(),
                 '' if l_edge is None else ', loss_edge: %f' % l_edge.item(),
+                '' if l_edge_dist is None else ', loss_edge_dist: %f' % l_edge_dist.item(),
+                '' if l_main_bl is None else ', loss_main_bl: %f' % l_main_bl.item(),
                 '' if l_sdf is None else ', loss_sdf: %f' % l_sdf.item(),
                 '' if l_ds is None else ', loss_ds: %f' % l_ds.item(),
+                '' if l_add is None else ', loss_add: %f' % l_add.item(),
                 '' if cons_state['l_cons'] is None else
                 ', loss_cons: %f' % cons_state['l_cons'].item(),
                 parts_str))
@@ -807,6 +1165,8 @@ def trainer_synapse(args, model, snapshot_path):
                     v_sum += 1.0 if v_den == 0 else 2.0 * v_inter / v_den
                     v_cnt += 1
             model.train()
+            if getattr(model, '_freeze_active', False):
+                sync_frozen_eval(model)
             v_dice = v_sum / max(v_cnt, 1)
             val_features.append({"epoch": epoch_num + 1, "val_dice": v_dice})
             with open(val_curve_path, "w", newline="", encoding="utf-8") as f:
@@ -875,7 +1235,7 @@ def trainer_synapse(args, model, snapshot_path):
         from metrics_carotid import compute_case_metrics, original_grid_pair, summarize
         test_set = CarotidDataset(root=args.root_path, list_file=os.path.join(split_dir, "test.txt"),
                                   split="test", img_size=args.img_size,
-                                  use_wavelet=bool(args.use_wavelet), edge_mode=edge_mode,
+                                  edge_mode=edge_mode,
                                   align_proto=bool(getattr(args, 'align_proto', 0)),
                                   a0_proto=bool(getattr(args, 'a0_prep', 0)))
         testloader = _DL(test_set, batch_size=1, shuffle=False, num_workers=args.num_workers)

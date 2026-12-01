@@ -13,7 +13,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .wavelet import haar_dwt_channels, laplacian_split_channels, laplacian_pyramid_channels
+from .wavelet import haar_dwt_channels
+from .lap import laplacian_full_channels
 
 
 def _bottleneck(channels, reduction):
@@ -83,24 +84,32 @@ class DDBEv2(nn.Module):
     因此本模块的开关必须整体开关，不能只去掉分解而保留 ECA。
     """
 
-    def __init__(self, channels, reduction=16, wave_op='haar'):
+    def __init__(self, channels, reduction=16, wave_op='haar', nolf=False):
         super(DDBEv2, self).__init__()
         # wave_op：把论文的 Haar 分解换成别的基，只改 HF/LF 的取法，其余 Eq.(1)–(6) 不变
-        if wave_op not in ('haar', 'lap', 'pyr'):
-            raise ValueError('wave_op 只支持 haar/lap/pyr，收到 %r' % (wave_op,))
+        if wave_op not in ('haar', 'lapf'):
+            raise ValueError('wave_op 只支持 haar/lapf，收到 %r' % (wave_op,))
         self.wave_op = wave_op
+        # nolf（2026-11-24）：Eq.4 的 LF 支整体不建，Eq.6 由三项相加改为 HF⊕CTX 两项
+        self.nolf = bool(nolf)
+        # lapf（2026-11-24）：Eq.3 的 HF 支只过一次全分辨率拉普拉斯卷积，跳过 Eq.3 的 U（转置卷积）
+        self.full_res = wave_op == 'lapf'
+        if self.full_res and not self.nolf:
+            raise ValueError('wave_op=lapf 要求 nolf=True（全分辨率 lap 无 LL，Eq.4 无从建立）')
         self.eca = ECAv2(channels, reduction)
-        # HF 支：cat(LH,HL,HH) 3C→C → B → δ → 3×3 → 转置卷积 → CE
-        self.hf_proj = nn.Conv2d(3 * channels, channels, 1, bias=False)
+        # HF 支：cat(LH,HL,HH) 3C→C → B → δ → 3×3 → 转置卷积 → CE（lapf 时 1×1 吃 C 通道幅值、无转置卷积）
+        self.hf_proj = nn.Conv2d(channels if self.full_res else 3 * channels, channels, 1, bias=False)
         self.hf_bn = nn.BatchNorm2d(channels)
         self.hf_conv = nn.Conv2d(channels, channels, 3, padding=1, bias=False)
-        self.hf_up = nn.ConvTranspose2d(channels, channels, 4, stride=2, padding=1, bias=False)
+        if not self.full_res:
+            self.hf_up = nn.ConvTranspose2d(channels, channels, 4, stride=2, padding=1, bias=False)
         self.hf_ce = ChannelAttentionV2(channels, reduction)
-        # LF 支：LL → 5×5 → B → δ → 转置卷积 → CE
-        self.lf_conv = nn.Conv2d(channels, channels, 5, padding=2, bias=False)
-        self.lf_bn = nn.BatchNorm2d(channels)
-        self.lf_up = nn.ConvTranspose2d(channels, channels, 4, stride=2, padding=1, bias=False)
-        self.lf_ce = ChannelAttentionV2(channels, reduction)
+        # LF 支：LL → 5×5 → B → δ → 转置卷积 → CE（nolf 时四个子模块都不创建）
+        if not self.nolf:
+            self.lf_conv = nn.Conv2d(channels, channels, 5, padding=2, bias=False)
+            self.lf_bn = nn.BatchNorm2d(channels)
+            self.lf_up = nn.ConvTranspose2d(channels, channels, 4, stride=2, padding=1, bias=False)
+            self.lf_ce = ChannelAttentionV2(channels, reduction)
         # CTX 支：7×7 → B → δ → CE → ⊙ F_ECA
         self.ctx_conv = nn.Conv2d(channels, channels, 7, padding=3, bias=False)
         self.ctx_bn = nn.BatchNorm2d(channels)
@@ -111,26 +120,30 @@ class DDBEv2(nn.Module):
 
     def forward(self, x):
         f_eca = self.eca(x)
-        if self.wave_op == 'lap':
-            ll, details = laplacian_split_channels(f_eca)
-        elif self.wave_op == 'pyr':
-            ll, details = laplacian_pyramid_channels(f_eca)
+        if self.full_res:
+            # lapf：全分辨率拉普拉斯幅值 → 1×1 → B → δ → 3×3 → CE（无 Eq.3 的 U）
+            hf = self.hf_proj(laplacian_full_channels(f_eca))
+            hf = F.relu(self.hf_bn(hf), inplace=True)
+            hf = self.hf_ce(self.hf_conv(hf))
         else:
             ll, details = haar_dwt_channels(f_eca)
+            hf = self.hf_proj(torch.cat(details, dim=1))
+            hf = F.relu(self.hf_bn(hf), inplace=True)
+            hf = self.hf_conv(hf)
+            hf = self.hf_ce(self.hf_up(hf))
 
-        hf = self.hf_proj(torch.cat(details, dim=1))
-        hf = F.relu(self.hf_bn(hf), inplace=True)
-        hf = self.hf_conv(hf)
-        hf = self.hf_ce(self.hf_up(hf))
-
-        lf = F.relu(self.lf_bn(self.lf_conv(ll)), inplace=True)
-        lf = self.lf_ce(self.lf_up(lf))
+        # Eq.4 的 LF 支（nolf 时整条跳过，LL 不参与融合）
+        lf = None
+        if not self.nolf:
+            lf = F.relu(self.lf_bn(self.lf_conv(ll)), inplace=True)
+            lf = self.lf_ce(self.lf_up(lf))
 
         ctx = F.relu(self.ctx_bn(self.ctx_conv(f_eca)), inplace=True)
         # Eq.5：F_ECA ⊙ CE(δ(B(φ7(F_ECA))))，CE 在此只当通道门控，不再乘回自身
         ctx = f_eca * self.ctx_ce.gate(ctx)
 
-        return self.cbam(self.fuse(hf + lf + ctx))
+        # Eq.6：nolf 时退化为 F_hf ⊕ F_ctx 两项相加
+        return self.cbam(self.fuse(hf + ctx if lf is None else hf + lf + ctx))
 
 
 # ACAMv2（论文 Eq.7–10）已于 2026-11-20 按用户要求整体移除。

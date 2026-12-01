@@ -45,7 +45,7 @@ parser.add_argument('--bdfr_v2', type=int, default=0)
 parser.add_argument('--bdfr_ddbe', type=int, default=1,
                     help='DDBE 块（含 ECA），与训练口径一致')
 parser.add_argument('--bdfr_wave_op', type=str, default='haar',
-                    choices=['haar', 'lap', 'pyr'])
+                    choices=['haar', 'lap'])
 parser.add_argument('--ffusion', type=int, default=0)
 parser.add_argument('--edge_fusion', type=str, default='none',
                     choices=['none', 'rel', 'relconst', 'mref'],

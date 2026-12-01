@@ -1,13 +1,12 @@
-﻿# 文献复现网络队列：纯卷积 U-Net 基线 / XNet（小波低高频双分支+X 形融合）/ GobletNet（双编码器+FAM）。
+﻿# 文献复现网络队列：纯卷积 U-Net 基线 / GobletNet（双编码器+FAM）。
 #
-# 三个网络各自独立训练，与 baseline/dual 互不混用（train.py --arch unet|xnet|gobletnet）。
+# 两个网络各自独立训练，与 baseline/dual 互不混用（train.py --arch unet|gobletnet）。
 # 口径与主队列一致：官方划分 SPARC 子集、200 epoch、每 5 epoch 评一次测试集、seed 1234。
-# 等效 batch 统一为 8：unet/gobletnet 用 bs4+ga2；xnet 双分支最吃显存（bs2 峰值 3.7GB），
-# 用 bs2+ga4。12GB 的 RTX 3060 下三者都在预算内，但别把显存吃到顶（WDDM 换页惩罚）。
+# 等效 batch 统一为 8：unet/gobletnet 用 bs4+ga2；12GB 的 RTX 3060 下都在预算内，
+# 但别把显存吃到顶（WDDM 换页惩罚）。
 #
 # 快照目录名与 train.py 拼出的一致（硬约束 2）：
 #   TU_pretrain_R50-ViT-B_16_skip3_epo200_bs4_ga2_224_SPARC_unet_c2d
-#   TU_pretrain_R50-ViT-B_16_skip3_epo200_bs2_ga4_224_SPARC_xnet_c2d
 #   TU_pretrain_R50-ViT-B_16_skip3_epo200_bs4_ga2_224_SPARC_gobletnet_c2d
 #
 # Usage:
@@ -45,12 +44,10 @@ $common = @(
     "--seed", "1234"
 )
 $pre4 = "TU_pretrain_R50-ViT-B_16_skip3_epo200_bs4_ga2_224"
-$pre2 = "TU_pretrain_R50-ViT-B_16_skip3_epo200_bs2_ga4_224"
 
-# 顺序即优先级：先 U-Net 基线（复现对照的锚点），再 XNet，最后 GobletNet。
+# 顺序即优先级：先 U-Net 基线（复现对照的锚点），最后 GobletNet。
 $jobs = @(
     @{ Name = "unet_sparc";     Args = @("train.py", "--arch", "unet",     "--batch_size", "4", "--grad_accum", "2") + $common; Snapshot = "${pre4}_SPARC_unet_c2d" },
-    @{ Name = "xnet_sparc";     Args = @("train.py", "--arch", "xnet",     "--batch_size", "2", "--grad_accum", "4") + $common; Snapshot = "${pre2}_SPARC_xnet_c2d" },
     @{ Name = "gobletnet_sparc"; Args = @("train.py", "--arch", "gobletnet", "--batch_size", "4", "--grad_accum", "2") + $common; Snapshot = "${pre4}_SPARC_gobletnet_c2d" }
 )
 

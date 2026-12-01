@@ -1,4 +1,4 @@
-# 实验方案与结论
+﻿# 实验方案与结论
 
 > 本文件只放三样东西：**当前口径、在跑 / 待跑、仍在用的结论**。
 > 已关闭 / 已判负 / 已作废的线与臂全部移到 [experiments-archive.md](experiments-archive.md)，这里不再复述。
@@ -47,6 +47,38 @@
 - **作废（不得再入表、不得再当对齐参照）**：旧残差 U-Net（`--unet_style res`，60.30 M）的全部读数（86.5455 / 0.22500 / HD 1.13618、SPARC 89.68、三 seed 87.83）；`bs4 + ga4`（等效 16）那批 U-Net 读数（含 base 臂 89.20）；`bs8 + ga2`（等效 16）批次；以及 **2026-11-21 12:20 之前**的所有 U-Net 读数。
 - **同时作废的口径来源**：`scripts/queue_align_unet.ps1`（11-20 写的「对齐」队列）对他配置的解读（wd 0 / 恒定 lr / clip 10 / 0.5+0.5 bce_dice）是拿到 A0 包之前的猜测，与 `run_config.json` 不符，**不得再挂载**。
 
+### 0.1.2 训练吞吐与 epoch 预算（2026-11-21 15:40 复核，数据取自同宿主同数据集的 `log.txt` 时间戳）
+
+现役 A0 配置（bs 8 + ga 1、100 ep）与旧协议（bs 4 + ga 2、200 ep）在 SPARC + 原版 U-Net 上的实测对比：
+
+| 项 | 旧 bs4+ga2 / 200 ep | 新 bs8+ga1 / 100 ep | 比值 |
+|---|---|---|---|
+| 端到端墙钟 | 92.3 min（20:13:49–21:46:09） | 24.3 min（14:12:44–14:37:00） | 3.8× 更短 |
+| 优化步数（eff batch 8） | 8800 | 3500 | 0.40× |
+| 每 epoch | 27.6 s（350 张/轮） | 14.7 s（280 张/轮） | 1.88× 更快 |
+| 每步耗时 | 0.626 s | 0.41 s | 1.53× 更快 |
+| 标片吞吐 | 12.7 slice/s | 19.0 slice/s | 1.5× |
+| 看过的切片总量 | ≈7.0 万（200×350） | ≈2.8 万（100×280） | 0.40× |
+
+提速的四个来源，按贡献排序：① bs4+ga2 的每一步要跑两次 forward/backward，bs8 一次 step 覆盖 8 张，Python 侧循环与显存带宽都省一截；② 旧配方 `--eval_test_every 5`，训练中在 160 例测试集上跑 40 次 HD/ASSD，新配方设为 0、只在 val（70 例）上逐轮算 Dice，省掉整段评估时间；③ A0 预处理把插值从 scipy `zoom(order=3)` 换成 `order=1`（双线性），CPU 侧单例开销下降；④ 现役划分 SPARC 训练集是 280 张（旧 `lists_Carotid2D` 是 350 张），每轮少 20% 的样本。
+
+**必须一起读的两条限制**：其一，新的快不是「同预算更快」，而是「少训练 60%」——2.8 万 vs 7.0 万张、3500 vs 8800 步；epoch 减半本身就是主要省时项。其二，`A0-PUNET-SPARC-base` 的 88.83（test，best-val ep63）与旧 `s42` 的 86.58 不是同协议读数：划分（`lists_official` vs `lists_Carotid2D`）、损失（`bce_dice_sum` vs `ce_dice`）、优化器（AdamW vs SGD）、预处理顺序全不同，**只能各自与本协议内的臂成对比较，不得写成「新代码精度更高」**。
+
+### 0.1.3 两条现役队列的收口排期（2026-11-21 15:40 重估）
+
+单卡串行（`queue_priority.ps1` 全序：`queue_a0_wrmm` p=32 先跑完 12 臂，`queue_a0_matrix` p=29 才接卡跑 16 臂）。每臂耗时按本日实测与历史同配置步时换算（bs4→bs8 系数 0.655，U-Net 每步 0.41 s、`dec_wrmm` 0.73 s、`+MLKM` 0.92 s；RHD I6 由 1.08 s/步折 0.71 s）：
+
+| 队列 | 剩余臂 | 预估时长 | 预计收口 |
+|---|---|---|---|
+| `queue_a0_wrmm` | 12（末臂 ZN×R50 `wrmmlap` 在跑） | ≈0.6 h | **11-21 ≈20:50** |
+| `queue_a0_nolf`（p=31，15:52 挂） | 2（SPARC / ZN 的 `wrmmlap+nolf`） | ≈2.0 h | **已暂停**（2026-11-21 20:42 停止，低频口径待裁决） |
+| `queue_a0_nolf_r50`（p=30，19:52 挂） | 2（**R50+DecoderCup** 的 SPARC / ZN `wrmmlap+nolf`） | ≈0.9 h | **已暂停**（同上；脚本保留，未启动过训练） |
+| `queue_a0_wrdm_rhd`（p=31，21:45 重挂） | 4（{PlainUNet, R50+DecoderCup} × {SPARC, ZN} 的 `wrdmlap+RHD`，不含 MLKM） | ≈2.7 h | **11-22 ≈00:20**（等 matrix 首臂交卡） |
+| `queue_a0_matrix` | 16（四格 × DDBE+lap / RHD / 叠加 / FGR；首臂 20:50 起） | ≈8.3 h（剩 15 臂） | **11-22 ≈10:00**（被联合队列顺延 ≈2.7 h） |
+
+不确定度约 ±1.5 h，来源是 DDBE+lap+RHD 叠加臂与 MLKM 臂的步时只有一条历史读数；若 `dec_WRMM+MLKM` 在 bs8 下 OOM（历史 reserved 11434 MiB），该臂会 exit 1 直接跳过、不重试、不降批，队列继续推进，整体排期前移。**单卡串行，不开并行**：15:40 实测显存 11160/12288 MiB、利用率 98%，只剩约 1.1 GB 余量，任何第二训练进程都会 OOM 或把两边都拖成 Wait，所有新臂只能排进队列等卡。
+
+
 
 ### 0.2 A0 口径下的现役消融队列（2026-11-21 重跑批）
 
@@ -60,6 +92,49 @@
 | FGR（解码器四级） | `--fgr 1` | 同上 |
 
 RHD 的基础项走 `--rhd_base bce_dice_sum`，与 A0 基线只差 `rhd_w·L_rhd`；历史 `ce_dice` 基础仍是默认，旧臂不受影响。**未纳入**：FGR+RHD（旧口径零读数，不属重跑项）、DDBE+FGR 同点串联（已知互覆，只在需要归因时单跑）。
+
+### 0.2.1 解码器 WRDM 低频消融：`--dec_wrmm_nolf`（2026-11-21 用户指派，跑前登记）
+
+现役 `wrmmlap` 的三个部件是 **拉普拉斯高频细节 + Haar 低频 LL + MLKM**。**术语先校准（2026-11-21 21:05）**：WRDM 里并没有「低频分支」——`HWD` 就是一级 Haar DWT 下采样，输出 4C 子带系数（LL 占 1/4 + LH/HL/HH），1×1 + BN + Sigmoid 相当于学一个**重建混合**；LL 只是那 4C 输入里的 1/4 通道，不是一条支路（论文 Eq.(2) 的 `Concat(X_L, X_HL, X_LH, X_HH)` 指的就是这 4C）。本臂把 `WRDM` 的 1×1 输入由 **4C 改 3C**（`_detail_split` 只返回 LH/HL/HH），右支 3×3 stride1 残差卷积与 MLKM 不动，**两支结构不变**；属子带级单变量消融，不是「删掉一条低频支」。
+
+| 项 | 内容 |
+|---|---|
+| 代码 | `networks/unet_wmren.py` 新增 `_detail_split()` 与 `WRDM(use_lowfreq=)`；`unet.py` / `vit_seg_modeling.py` 透传 `dec_wrmm_nolf`；`train.py` 新增 `--dec_wrmm_nolf`（必须与 `--dec_wrmm` 同开），快照后缀 `_nolf` |
+| 参数 | 完整 `wrmmlap` 50,358,146 → 本臂 **50,009,986**（少 348,160 = 512²+256²+128²+64²，每级 4C²→3C²）；`wrdmlap` 同口径也少同样多 |
+| 冒烟 | `Temp/smoke_dec_wrmm_nolf.py`（CPU）全绿：参数差与手算一致、前向 (1,2,224,224) 有限、`wave` 的 1×1 in_channels 4C→3C、同 seed 基础权重 114 键逐位相同、梯度非零、与完整臂输出不同 |
+| 臂 | `scripts/queue_a0_nolf.ps1`（p=31）两臂：`A0-PUNET-SPARC-wrmmlap-nolf` → `A0-PUNET-ZN-wrmmlap-nolf`，其余与 `queue_a0_wrmm` 的 `wrmmlap` 臂逐字相同（`--recipe a0`、`lists_official`、seed 42、bs8/ga1、100 ep、`--dec_wrmm 1 --dec_wrmm_op lap --dec_wrmm_mlkm 1`）。**R50+DecoderCup 宿主的两格**由 `scripts/queue_a0_nolf_r50.ps1`（p=30，2026-11-21 19:52 补齐）提供：`A0-R50DC-SPARC-wrmmlap-nolf` → `A0-R50DC-ZN-wrmmlap-nolf`，`--arch baseline --vit_layers 0`，其余同上；该宿主 25,568,178 → **25,481,906**（−86,272 = 256²+128²+64²+16²，`Temp/smoke_dec_wrmm_nolf_r50.py` 已验） |
+| 判定 | 对同格 A0 基线：ΔDice ≥ +0.5 且 ΔHD ≤ −0.1 mm；并直接与同协议 `wrmmlap` 配对，读「去掉 LL 后是掉还是涨」。单 seed 只作筛选，过线才 42/317/1029 |
+| 口径约束 | 这是**新结构变量**，不是「换算子」；Δ 只能和本协议（bs8/ga1 · a0 · lists_official）里的 `wrmmlap` 臂比，不得与旧 `lap` 臂或历史 `dwrmm` 读数跨协议继承 |
+
+### 0.2.2 低频口径定案：一律去掉（2026-11-24 用户指令）
+
+用户定案「以后全部沿用放弃低频」——理由是老师一直要求把低频去掉。落地口径：解码器频带支的默认配置改为 **`--dec_wrmm 1 --dec_wrmm_op lap --dec_wrmm_nolf 1`**（左支 4C → 3C，只留三支高频细节），MLKM 分支同时停用（同日要求移出台账）。
+
+**2026-11-24 19:30 口径再确认（用户明确，DDBE 专属）**：用户要的 DDBE 不是「只摘掉 LL 的 `lap + nolf`」，而是**把低频与高频一并换成一次全分辨率 lap 算子**，即 v1 `--ddbe 4 --ddbe_hf_op lapf --ddbe_nolf 1`、v2 `--bdfr_v2 1 --bdfr_wave_op lapf --bdfr_nolf 1`。据此三条落地规则：① [results.md](results.md) §14 中含 LF 的八格（`_ddbe4_ddhflap` / `_bdfr2_na_bwlap`）已于 2026-11-26 按用户判定整批删除（含低频口径做错，读数不再保留）；② DDBE 正式表只收 `lapf` 版本，baseline 与 RHD 单挂两行不含频带模块、读数照旧有效；③ 交付表格里 DDBE 行统一标 `lapf`，尚未跑出的格子留空，不拿含 LF 的数顶替。
+
+事实校准三条，避免把「没删低频」误当成疏漏：① `nolf` 开关是 **2026-11-21 才落地**的，此前所有 `wrdmlap` / `wrmmlap` 臂都是 4 子带（LL 占 1/4 通道）的重建混合，不是忘了删；② 11-22 落盘的四条 nolf 臂实际是 `--dec_wrmm_mlkm 1 --dec_wrmm_nolf 1`（WRMM 全量去 LL），**「WRDM(lap)+nolf、不含 MLKM」这一格至今零 run**，已在 [results.md](results.md) §15 从表里移出；③ WRDM 里没有独立的「低频支路」，LL 只是 4C 输入里的 1/4 通道，`nolf` 是子带级单变量消融。
+
+**2026-11-24 14:44 挂队列，15:41 重挂**（`scripts/queue_a0_nolf_all.ps1`，p=30，脱离会话后台启动；首次 queue PID 6992 于 15:30 停掉，重挂后 PID 14648、首臂 15:41 起跑）。共 12 臂：
+
+| # | 宿主 | 开关 | 说明 |
+|---|---|---|---|
+| 1–4 | Plain U-Net / R50+DecoderCup × SPARC/ZN | `--dec_wrmm 1 --dec_wrmm_op lapf` | **全分辨率拉普拉斯算子**：左支只过一次 lap（4 邻域 → abs → 逐样本 z-score），不分解、不降采样、不插值回填，天然无低频；新增 `--dec_wrmm_op lapf` 与 `laplacian_full_channels()` |
+| 5–8 | Plain U-Net × SPARC/ZN × {单挂, +RHD I6} | `--ddbe 4 --ddbe_hf_op lapf --ddbe_nolf 1` | 2026-11-24 16:15 改：HF 支只过一次全分辨率拉普拉斯卷积，跳过 `hf_up`（转置卷积上采样）；`lapf` 强制 `nolf=1` |
+| 9–12 | R50+DecoderCup × SPARC/ZN × {单挂, +RHD I2} | `--bdfr_v2 1 --bdfr_wave_op lapf --bdfr_nolf 1` | 同上：Eq.3 的 HF 支走全分辨率 lap，跳过 Eq.3 的 U；Eq.4 本已不建（nolf） |
+
+**口径变更（2026-11-24 15:30 用户指出）**：原定 1–4 臂是 `--dec_wrmm_op lap --dec_wrmm_nolf 1`，即仍走 DWT 到 H/2、再 `F.interpolate` 回到 H 的「降采样—回填」结构，只是把 LL 从 4C 里摘掉。用户要求的是**把频带支直接换成一次 lap 算子、不做分解与回填**（特征图被砍半再插值回来这一环本身就不要），因此新增 `lapf`：`WRDM` 在 `wave_op='lapf'` 时 `wave` 的 1×1 输入通道回到 `ch_in`（不再是 4C/3C），`stride=1` 档尺寸天然与残差支相同、不再插值，`stride=2` 档用与 `laplacian_split_channels` 同口径的 2×2 均值池化对齐。CPU 冒烟 `Temp/smoke_wrdm_lapf_20261124.py`：stride=1 出入同形（56²）、stride=2 出 56²、wave 首层 256→64 通道（C=64 时少 3C²=12,288 参数/级）、`PlainUNet(dec_wrmm1+lapf)` 47.76M 前向正常。
+
+被撤下的 `lap + nolf` 臂只跑完 1 条（SPARC，U-Net 宿主，15:25 完成，41 min）：Dice 89.773 / ASSD 0.15567 / HD 0.81318（n=160），与含 LL 的 `wrdmlap`（89.859 / 0.15447 / 0.7770）同水平；SPARC 快照 `..._punet_dwrmm1_lap_nolf_a0rec_adamw_clip1` 保留可查，中南那条未跑完（15:38 终止，不作读数）。
+
+快照后缀：v1 `..._ddbe4_ddhflap_nolf`，v2 `..._bdfr2_na_bwlap_bwnolf`，WRDM 侧 `..._dwrmm1_lapf`。CPU 冒烟（`Temp/smoke_ddbe_nolf_20261124.py`）：DDBE v1 单块 C=64 由 440,038 → 331,366 参数（−108,672 = LF 104,576 + fuse 少一列 4,096），v2 由 494,050 → 324,962（−169,088）；宿主 `PlainUNet(ddbe4+lap+nolf)` 与 `DecoderCupBDFR(lap+nolf)` 前向形状不变、输出有限、初始化点恒等起步成立。对照为含 LF 的 `A0-PUNET-*-ddbe4-lap` 与 `A0-R50DC-*-bdfr2_na_bwlap`；判据同 §14（Dice/ASSD/HD 绝对值，单 seed 只作筛选）。
+
+遗留口径问题（2026-11-24 16:15 已按用户指令处理）：DDBE 原先也是「半分辨率分解 → 转置卷积上采样」，与撤掉的 WRDM 结构同型；现改为 `lapf`：HF 支 `laplacian_full_channels(f)`（全分辨率、零参数）→ 1×1 → 3×3 → BN → CA，尺寸不变，`hf_up` 整个不建；v2 同理跳过 Eq.3 的 U。两个新旗标都强制 nolf：`--ddbe_hf_op lapf` 必须配 `--ddbe_nolf 1`，`--bdfr_wave_op lapf` 必须配 `--bdfr_nolf 1`（LL 是半分辨率的，留着就没有合法尺寸可用）。冒烟（`Temp/smoke_ddbe_nolf_20261124.py` 的 `check_lapf`）：v1 单块 C=64 由 331,366 → 257,574 参数（少 3C·C 的 1×1 一列 + 4×4 转置卷积）、v2 324,962 → 251,234、`PlainUNet(ddbe4+lapf)` 与 `DecoderCupBDFR(lapf)` 前向正常、v1 初始化点仍逐位恒等。
+
+另注：`DDBE` 去 LF 后 `band_gate` 的 `w_lf` 分量没有落点（跨位置耦合只在 nolf=False 时用满 2C 门），本队列的 12 臂均未开 `--fgr_ddbe_couple`，不影响读数。
+
+**2026-11-24 15:23 第二段：原口径（保留 LF）重跑八臂 —— 16:20 已撤销**（用户指令「没必要，不需保留」）。`scripts/queue_a0_lf_rerun.ps1`（p=29）在等卡阶段被停掉（PID 2004），一条都没跑，无快照目录产生。撤销原因：正式口径只保留「全分辨率 lap、无分解/无上采样」这一版，含 LF 的历史臂（`_ddbe4_ddhflap` / `_bdfr2_na_bwlap`）仅作历史旁证，不再重跑。
+
+原计划（存档）：DDBE v1 `--ddbe 4 --ddbe_hf_op lap --ddbe_nolf 0`、v2 `--bdfr_v2 1 --bdfr_wave_op lap --bdfr_nolf 0`，各 {SPARC, ZN} × {单挂, +RHD（I6/I2）}，共 8 臂，入库时加 `--tag lf` 另立目录。
 
 ## 1. 在跑（2026-11-07）
 

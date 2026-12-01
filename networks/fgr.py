@@ -8,22 +8,15 @@ DCT 谱描述子，改写只作用于两条频带支。若 FGR ≈ DDBE 且 plai
 
 结构（恒等起步，「一条链上只能有一个零」）：
     x ────────────────────────────────┐（残差主干）
-    ├─ laplacian_split → hf = |LH|+|HL|+|HH|（双线性上采样回原分辨率）、lf = LL
-    ├─ DCT 谱描述子：z_c = <cat[x,hf,lf]_c, base_c>，固定多谱基（借用公开算子：
+    ├─ lapf → hf = |Laplacian(x)|（全分辨率，逐样本 z-score，不拆子带、不留低频）
+    ├─ DCT 谱描述子：z_c = <cat[x,hf]_c, base_c>，固定多谱基（借用公开算子：
     │   FcaNet, ICCV 2021 的多谱通道注意力思想，此处按论文口径固定 4×4 频率网格）
     ├─ 门 w = σ(Linear(z))，零权重 + bias 2.0 → 初始 w ≈ σ(2.0) ≈ 0.88（接近全开）
-    └─ y = x + fuse(w ⊙ [hf, lf])，fuse 1×1 零初始化（唯一零点）
+    └─ y = x + fuse(w ⊙ hf)，fuse 1×1 零初始化（唯一零点）
 
-门只作用于频带支（2C）而不作用于 x 主干：fuse 零初始化下输出逐位 = x，
+门只作用于频带支（C）而不作用于 x 主干：fuse 零初始化下输出逐位 = x，
 第 0 步梯度就流向 fuse（直连）与 gate（经 fuse 移动后）——与 DDBE 同型，
 不属于「双重零冻死」。
-
-mode='band'（FBGR 分带档，2026-11-10）：R50 上 FGR 与 DDBE-lap 同点串联互覆
-（90.632 < 单臂 90.795/90.996），诊断是 single-core 改写把两带内容搅在同一
-2C→C 投影里，与 DDBE 的拼接改写形成同型算子互抢。band 档把改写拆成两枚
-C→C 零核并联：y = x + fuse_hf(w_hf⊙hf) + fuse_lf(w_lf⊙lf)，高低频各走
-各核互不串带；gate 仍是一枚 3C→2C Linear（前 C 列管 hf、后 C 列管 lf），
-DCT 谱描述子完全复用，不新增门。参数量 8C²+4C/级（比 whole 档多 C 个 bias）。
 """
 import math
 
@@ -31,7 +24,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .wavelet import laplacian_split_channels
+from .lap import laplacian_full_channels, laplacian_mag
+from .wavelet import haar_dwt_channels
 
 
 def _dct_bases(channels, height, width, n_freq=16):
@@ -107,12 +101,11 @@ class EFF(nn.Module):
     def forward(self, x, deep):
         ctx = F.interpolate(self.proj(deep), size=x.shape[-2:],
                             mode="bilinear", align_corners=False)
-        ll_x, details = laplacian_split_channels(x)
-        hf = F.interpolate(details[0].abs() + details[1].abs() + details[2].abs(),
-                           size=x.shape[-2:], mode="bilinear", align_corners=False)
-        ll_ctx, _ = laplacian_split_channels(ctx)
-        lf = F.interpolate(ll_ctx, size=x.shape[-2:], mode="bilinear", align_corners=False)
+        hf = laplacian_mag(x)                       # 高频：全分辨率纯 Laplacian
+        lf = F.interpolate(haar_dwt_channels(ctx)[0], size=x.shape[-2:],
+                           mode="bilinear", align_corners=False)   # 低频：显式 Haar LL
         if self.lf_diff:
+            ll_x = haar_dwt_channels(x)[0]
             lf = lf - F.interpolate(ll_x, size=x.shape[-2:],
                                     mode="bilinear", align_corners=False)
         gate_in = torch.cat([x, ctx], dim=1)
@@ -124,44 +117,227 @@ class EFF(nn.Module):
         return x + self.fuse(w * torch.cat([hf, lf], dim=1))
 
 
-class FGR(nn.Module):
-    """输入输出同形 (B,C,H,W)，H/W 需为偶数（laplacian_split 要求，28/56/112/224 均满足）。
+class FGRCross(nn.Module):
+    """FGR-Cross：把「skip 的高频细节」与「解码器（上采样）的语义低频」分工后回注。
 
-    return_gate=True 时额外返回逐通道谱门 w (B,2C,1,1)（前 C 列管 hf、后 C 列管 lf），
-    供跨位置耦合使用（编码器 FGR → 解码器 DDBE 的频带支，见 DDBE.forward 的 band_gate
-    与 UNet 的 couple 开关）。门本身是模块的中间量，导出不改变任何数值与参数量。
+    动机（2026-11-28 用户指派）：FGR 现在两条频带支都取自解码器**自身**的 x，
+    等于只用一份特征自娱自乐；而这一步真正缺的是跨路互补——skip 分辨率高、
+    纹理/边缘好但语义弱，上采样支语义粗但定位稳（原始尺度 14²/28²）。
+
+    与 ABF（results.md §5(10)，u_L−s_L / s_H−u_H 的纯残差搬运，+0.037 判噪）
+    和 EFF（编码器侧跨尺度，lf 取更深一级）的区别有三点：
+      ① 保留 FGR 的 DCT 谱门，门看得见 [x, hf, lf] 三份内容，不是固定 α；
+      ② 改写落在主链（解码器输出），不在 skip 副本上（FGRSkip 87.76 的教训）；
+      ③ 不直接拼两路，而是可选去掉两路的公共成分（diff=True）：
+         hf = ReLU(hf_skip − hf_x)、lf = lf_up − lf_skip，
+         只搬运「skip 独有的细节 / 上采样独有的低频」，避开共线带来的重复计权。
+
+    y = x + fuse(w ⊙ [hf, lf])，fuse 零初始化 → 初始 y ≡ x 逐位相等（同一套恒等起步）。
+    参数：gate 3C→2C、fuse 2C→C（band 档两枚 C→C），与 FGR 同量。
     """
 
-    def __init__(self, channels, height, width, n_freq=16, mode="whole"):
+    def __init__(self, channels, height, width, n_freq=16, mode="whole",
+                 skip_channels=None, require_skip=False, band="lapf"):
         super().__init__()
+        if band != "lapf":
+            raise ValueError(
+                "FGRCross: band=%r 不支持；split 已删除，lap 不再对齐小波，只保留 'lapf'"
+                % (band,))
         C = channels
+        self.C = C
         self.mode = mode
-        self.gate = nn.Linear(3 * C, 2 * C)
-        if mode == "band":
-            # FBGR：高低频各一枚 C→C 1×1 零核并联，两带互不串带（见模块 docstring）
-            self.fuse_hf = nn.Conv2d(C, C, 1)
-            self.fuse_lf = nn.Conv2d(C, C, 1)
-        else:
-            self.fuse = nn.Conv2d(2 * C, C, 1)
+        self.band = band
+        # require_skip（2026-11-30）：该级在 n_skip 覆盖范围内，skip 必须到位。
+        # 缺 skip 时直接抛错，不再退回取 x —— 旧兜底把接线 bug 变成了「自门控」
+        # 的合法读数（R50 四臂作废），静默失败比崩溃代价大得多。
+        self.require_skip = bool(require_skip)
+        # 2026-11-30：R50 前两级 skip 通道 ≠ x 通道（512 vs 256、256 vs 128），
+        # 旧版没有投影，一旦 skip 真的传进来 gate_in 就是 3C 以外的宽度而崩。
+        # 与 FGRCrossV3.proj_s 同一套写法：一枚 1×1 把 skip 侧频带投到 C。
+        self.sk_c = C if skip_channels is None else skip_channels
+        self.proj_s = (nn.Conv2d(self.sk_c, C, 1, bias=False)
+                       if self.sk_c != C else nn.Identity())
+        self.gate = nn.Linear(2 * C, C)
+        self.fuse = nn.Conv2d(C, C, 1)
         nn.init.zeros_(self.gate.weight)
         nn.init.constant_(self.gate.bias, 2.0)
-        for m in ([self.fuse_hf, self.fuse_lf] if mode == "band" else [self.fuse]):
-            nn.init.zeros_(m.weight)
-            nn.init.zeros_(m.bias)
+        nn.init.zeros_(self.fuse.weight)
+        nn.init.zeros_(self.fuse.bias)
+        self.register_buffer(
+            'dct_base', _dct_bases(2 * C, height, width, n_freq), persistent=False)
+
+    @staticmethod
+    def _hf(x):
+        hf = laplacian_mag(x)
+        lf = F.interpolate(haar_dwt_channels(x)[0], size=x.shape[-2:],
+                           mode="bilinear", align_corners=False)
+        return hf, lf
+
+    def forward(self, x, skip=None, up=None):
+        def at(t, ref):
+            return (t if t.shape[-2:] == ref.shape[-2:] else
+                    F.interpolate(t, size=ref.shape[-2:], mode="bilinear", align_corners=False))
+        if skip is None:
+            if self.require_skip:
+                raise RuntimeError(
+                    'FGRCross: 该级在 n_skip 覆盖内，skip 不应为 None（接线错误）。'
+                    '不退回取 x —— 那会把 Cross 静默跑成自门控/恒等。')
+            src = x                      # 仅 n_skip 之外的级（如 R50 第 4 级 224²）
+        else:
+            src = skip
+        # lapf 档：hf 只过一次全分辨率 Laplacian，不拆子带、不取低频、不做差分。
+        hf_s = laplacian_full_channels(src)
+        if self.sk_c != self.C:
+            if hf_s.shape[1] != self.sk_c:
+                raise RuntimeError(
+                    'FGRCross(lapf): skip 通道 %d ≠ 声明的 skip_channels %d'
+                    % (hf_s.shape[1], self.sk_c))
+            hf_s = self.proj_s(hf_s)
+        hf_s = at(hf_s, x)
+        z = (torch.cat([x, hf_s], dim=1) * self.dct_base.unsqueeze(0)).sum(dim=(2, 3))
+        w = torch.sigmoid(self.gate(z)).unsqueeze(-1).unsqueeze(-1)
+        return x + self.fuse(w * hf_s)
+
+
+class FGRCrossV3(nn.Module):
+    """FGR-Cross v3（2026-11-30 用户批准试跑）：替代式三源门控融合。
+
+    与 FGRCross（v1）的差别：
+      ① 融合策略从「残差改写」升级为「三源动态加权 + concat + 1×1 静态混合」：
+         y = Fuse1x1([w_x⊙x, w_h⊙m⊙hf_s, w_l⊙lf])，x 本身作为材料参与（全带信息不丢）；
+      ② 空间门 m 是「对齐后的相似度」：W_s/W_x 两枚 1×1 把两路 lap 幅值投到公共
+         空间，再逐位置通道点积 / sqrt(C) → σ。修掉 v1 diff/相似度门跨空间裸比的
+         缺陷（通道无对应、编码器散斑与解码器语义边界错位），对齐由损失训出来；
+      ③ lf 取自 ctx（编码器更深层语义）：single = 只用更深一级；agg = 自顶向下
+         级联聚合全部更深层。各级 ctx 通道不同，跨级相加需一枚 C_prev→C 横向 1×1
+         （agg 比 single 每级多 C_prev·C 参数，C_prev 取上一级解码通道，
+          DecoderCup 下例如 64←16；最浅一级无上一级、该核闲置）；
+      ④ 默认直接替代（fuse 正常初始化、链上无零核；解码器本就从零训练，无预训练
+         统计可保护）；residual=1 回退旧纪律版 y = x + 零核(w⊙[m⊙hf_s, lf])，
+         作为「替代 vs 残差」单变量对照。
+
+    初始化：gate 零权重 + bias 2.0（w≈0.88 接近全开，非零不冻梯度）；replace 档
+    fuse 默认初始化；residual 档 fuse 零初始化是唯一零点。
+    参数（replace 档）：proj C·D + gate 9C²+3C + W_s/W_x 2C² + fuse 3C²+C
+    = 14C²+4C+C·D；residual 档 13C²+4C+C·D；gate_m=0 再减 2C²；
+    agg 档每级再加 C_prev·C（横向投影，无上一级的那一级闲置）。
+    """
+
+    def __init__(self, channels, deep_channels, height, width, n_freq=16,
+                 gate_m=True, ctx_mode="single", residual=False, skip_channels=None,
+                 prev_channels=None):
+        super().__init__()
+        C = channels
+        self.size = (height, width)
+        # R50 第 2 级 skip 通道(64)≠x 通道(128)：把 hf_s 投到 C，统一三源通道
+        sk_c = C if skip_channels is None else skip_channels
+        self.proj_s = (nn.Conv2d(sk_c, C, 1, bias=False)
+                       if sk_c != C else nn.Identity())
+        self.gate_m = bool(gate_m)
+        self.ctx_mode = ctx_mode
+        self.residual = bool(residual)
+        self.proj = nn.Conv2d(deep_channels, C, 1, bias=False)
+        if self.ctx_mode == "agg" and prev_channels is not None:
+            # 横向投影的入口通道 = 上一级 ctx 的通道数，不是 C/2：DecoderCup 的
+            # decoder_channels 是 (256,128,64,16)，C=64 那一级的上一级只有 16 通道，
+            # 按 C//2 建的核会直接抛 shape 错误（2026-11-30 SPARC-v3-agg 首跑即挂）。
+            # 无上一级的那一级不建核，避免留一枚永远不用的参数。
+            self.proj_prev = nn.Conv2d(prev_channels, C, 1, bias=False)
+        self.gate = nn.Linear(3 * C, 3 * C)
+        if self.gate_m:
+            self.ws = nn.Conv2d(C, C, 1, bias=False)
+            self.wx = nn.Conv2d(C, C, 1, bias=False)
+        self.fuse = nn.Conv2d((2 if self.residual else 3) * C, C, 1)
+        nn.init.zeros_(self.gate.weight)
+        nn.init.constant_(self.gate.bias, 2.0)
+        if self.residual:
+            nn.init.zeros_(self.fuse.weight)
+            nn.init.zeros_(self.fuse.bias)
         self.register_buffer(
             'dct_base', _dct_bases(3 * C, height, width, n_freq), persistent=False)
 
-    def forward(self, x, return_gate=False):
-        ll, details = laplacian_split_channels(x)
-        hf = F.interpolate(details[0].abs() + details[1].abs() + details[2].abs(),
-                           size=x.shape[-2:], mode="bilinear", align_corners=False)
-        lf = F.interpolate(ll, size=x.shape[-2:], mode="bilinear", align_corners=False)
-        gate_in = torch.cat([x, hf, lf], dim=1)
-        z = (gate_in * self.dct_base.unsqueeze(0)).sum(dim=(2, 3))     # (B,3C) DCT 谱描述子
-        w = torch.sigmoid(self.gate(z)).unsqueeze(-1).unsqueeze(-1)    # (B,2C,1,1)
-        if self.mode == "band":
-            w_hf, w_lf = w.chunk(2, dim=1)   # gate 前 C 列管 hf、后 C 列管 lf，不新增门
-            y = x + self.fuse_hf(w_hf * hf) + self.fuse_lf(w_lf * lf)
+    def make_ctx(self, deep, ctx_prev=None):
+        """ctx = Up(1×1(deep))；agg 档再加 Up(1×1(ctx_prev))（级联聚合）。"""
+        ctx = F.interpolate(self.proj(deep), size=self.size,
+                            mode="bilinear", align_corners=False)
+        if self.ctx_mode == "agg" and ctx_prev is not None:
+            proj_prev = getattr(self, "proj_prev", None)
+            if proj_prev is None:
+                raise RuntimeError(
+                    "FGRCrossV3(ctx_mode=agg) 收到 ctx_prev 但没有 proj_prev："
+                    "构造时未给 prev_channels（该级本应无上一级）")
+            ctx = ctx + F.interpolate(proj_prev(ctx_prev), size=self.size,
+                                      mode="bilinear", align_corners=False)
+        return ctx
+
+    def forward(self, x, skip, ctx):
+        hf_s, _ = FGRCross._hf(skip)
+        hf_s = self.proj_s(hf_s)
+        if hf_s.shape[-2:] != x.shape[-2:]:
+            if hf_s.shape[-1] > x.shape[-1]:
+                hf_s = F.avg_pool2d(hf_s, 2)
+            else:
+                hf_s = F.interpolate(hf_s, size=x.shape[-2:], mode="bilinear",
+                                     align_corners=False)
+        hf_x, _ = FGRCross._hf(x)
+        _, lf = FGRCross._hf(ctx)
+        gate_in = torch.cat([x, hf_s, lf], dim=1)
+        z = (gate_in * self.dct_base.unsqueeze(0)).sum(dim=(2, 3))     # (B,3C)
+        w = torch.sigmoid(self.gate(z)).unsqueeze(-1).unsqueeze(-1)    # (B,3C,1,1)
+        w_x, w_h, w_l = w.chunk(3, dim=1)
+        if self.gate_m:
+            C = x.shape[1]
+            m = torch.sigmoid((self.ws(hf_s) * self.wx(hf_x)).sum(dim=1, keepdim=True)
+                              / math.sqrt(C))                          # (B,1,H,W)
         else:
-            y = x + self.fuse(w * torch.cat([hf, lf], dim=1))
+            m = 1.0
+        if self.residual:
+            return x + self.fuse(torch.cat([w_h * m * hf_s, w_l * lf], dim=1))
+        return self.fuse(torch.cat([w_x * x, w_h * m * hf_s, w_l * lf], dim=1))
+
+
+class FGR(nn.Module):
+    """输入输出同形 (B,C,H,W)。
+
+    return_gate=True 时额外返回逐通道谱门 w (B,C,1,1)，供跨位置耦合使用
+    （编码器 FGR → 解码器 DDBE 的频带支，见 DDBE.forward 的 band_gate 与 UNet 的
+    couple 开关）。门本身是模块的中间量，导出不改变任何数值与参数量。
+    """
+
+    def __init__(self, channels, height, width, n_freq=16, mode="whole", band="lapf"):
+        super().__init__()
+        if band != "lapf":
+            raise ValueError(
+                "FGR: band=%r 不支持；split 已删除，lap 不再对齐小波，只保留 'lapf'"
+                % (band,))
+        C = channels
+        self.mode = mode
+        self.band = band
+        # band='lapf'（2026-12-01 用户口径）：频带支只过一个全分辨率 Laplacian 算子，
+        # 不拆分、不池化回填、不留低频——去掉「为对齐小波变换」做的那套分解重建。
+        # 门输入 2C（x、hf），输出 C 个逐通道门，改写核 C→C。
+        self.gate = nn.Linear(2 * C, C)
+        self.fuse = nn.Conv2d(C, C, 1)
+        nn.init.zeros_(self.gate.weight)
+        nn.init.constant_(self.gate.bias, 2.0)
+        nn.init.zeros_(self.fuse.weight)
+        nn.init.zeros_(self.fuse.bias)
+        self.register_buffer(
+            'dct_base', _dct_bases(2 * C, height, width, n_freq), persistent=False)
+        # 2026-11-25：门控加权边界损失（--loss rhd --rhd_gate 1）需要一张空间图。
+        # 门 w 是逐通道标量、没有空间分辨率；这里导出「门控后的高频响应」：
+        #   gated_hf = mean_c(w_hf) ⊙ mean_c(hf)，形状 (B,1,H,W)
+        # 语义 = 该位置的高频证据 × 门对其的信任度。detach 后仅作损失掩码，
+        # 不参与反传（避免与主损失共享二阶图）。export_hf=False 时行为与历史逐位一致。
+        self.export_hf = False
+        self.last_gated_hf = None
+
+    def forward(self, x, return_gate=False):
+        hf = laplacian_full_channels(x)
+        z = (torch.cat([x, hf], dim=1) * self.dct_base.unsqueeze(0)).sum(dim=(2, 3))
+        w = torch.sigmoid(self.gate(z)).unsqueeze(-1).unsqueeze(-1)
+        if self.export_hf:
+            self.last_gated_hf = (w.mean(dim=1, keepdim=True)
+                                  * hf.mean(dim=1, keepdim=True)).detach()
+        y = x + self.fuse(w * hf)
         return (y, w) if return_gate else y

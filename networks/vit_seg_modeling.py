@@ -419,6 +419,8 @@ class DecoderCup(nn.Module):
         # FEM（--r50_fdf 解码器四级）/ FGR（--fgr）：同样由 VisionTransformer 最后挂载
         self.fem_dec = None
         self.fgr_all = None
+        self.fgr_cross = False
+        self.fgr_v3 = False
         # FreqDINO 移植（--fd_mfea / --fd_fgbr）：四级全挂（28²/256 → 56²/128 →
         # 112²/64 → 224²/16），每级独立实例；同样最后挂载保证 RNG 对齐
         self.fd_mfea = None
@@ -469,10 +471,22 @@ class DecoderCup(nn.Module):
         x = hidden_states.permute(0, 2, 1)
         x = x.contiguous().view(B, hidden, h, w)
         x = self.conv_more(x)
+        bott = x  # 14²/512，v3 的 level0 语义来源
         aux = [] if self.fds is not None else None
         if aux is not None:
             aux.append(x)          # 14² / 512（conv_more 输出）
         ds_aux = [] if self.ds_heads is not None else None
+        if getattr(self, 'fgr_v3', False):
+            # ctx 自顶向下：level0←瓶颈、level1←feat0、level2←feat1、level3←feat2
+            if features is not None and len(features) >= 3:
+                deeps = (bott, features[0], features[1], features[2])
+            else:
+                deeps = (bott, bott, bott, bott)
+            ctxs, prev = [None] * 4, None
+            for i in (3, 2, 1, 0):
+                ctxs[i] = self.fgr_all[i].make_ctx(deeps[i], prev)
+                prev = ctxs[i]
+            self._v3_ctxs = ctxs
         for i, decoder_block in enumerate(self.blocks):
             if features is not None:
                 skip = features[i] if (i < self.config.n_skip) else None
@@ -494,7 +508,13 @@ class DecoderCup(nn.Module):
             if self.fem_dec is not None:
                 x = self.fem_dec[i](x)
             if self.fgr_all is not None:
-                x = self.fgr_all[i](x)
+                if getattr(self, 'fgr_v3', False):
+                    sk = skip if skip is not None else x
+                    x = self.fgr_all[i](x, sk, self._v3_ctxs[i])
+                elif getattr(self, 'fgr_cross', False):
+                    x = self.fgr_all[i](x, skip=skip)
+                else:
+                    x = self.fgr_all[i](x)
             if self.fd_mfea is not None:
                 x = self.fd_mfea[i](x)
             if self.fd_fgbr is not None:
@@ -526,12 +546,13 @@ class DecoderCupBDFR(nn.Module):
     融合只能落在上采样之后，这是骨干决定的相位差。
     """
 
-    def __init__(self, config, use_ddbe=True, wave_op='haar'):
+    def __init__(self, config, use_ddbe=True, wave_op='haar', nolf=False):
         super(DecoderCupBDFR, self).__init__()
         self.config = config
         self.n_skip = config.n_skip
         self.use_ddbe = use_ddbe
         self.wave_op = wave_op
+        self.nolf = bool(nolf)
         head_channels = 512
         self.conv_more = Conv2dReLU(config.hidden_size, head_channels, 3, padding=1, use_batchnorm=True)
         decoder_channels = list(config.decoder_channels)
@@ -546,7 +567,8 @@ class DecoderCupBDFR(nn.Module):
         self.conv2 = nn.ModuleList([
             Conv2dReLU(oc, oc, 3, padding=1, use_batchnorm=True) for oc in decoder_channels])
         if use_ddbe:
-            self.ddbe = nn.ModuleList([DDBEv2(c, wave_op=wave_op) for c in in_channels])
+            self.ddbe = nn.ModuleList(
+                [DDBEv2(c, wave_op=wave_op, nolf=nolf) for c in in_channels])
         self.fds = None  # BDFR 版不接 FDS
 
     def forward(self, hidden_states, features=None):
@@ -584,16 +606,17 @@ class FDSHeads(nn.Module):
 
 class VisionTransformer(nn.Module):
     def __init__(self, config, img_size=224, num_classes=21843, zero_head=False, vis=False,
-                 edge_in=False, edge_op="wavelet", wavelet_basis="haar", ddbe_level=0,
-                 ddbe_hf_op="haar", hf_branch=False, hf_lambda=0.3,
-                 bdfr_v2=False, bdfr_ddbe=True, bdfr_wave_op="haar",
+                 edge_in=False, edge_op="wavelet", ddbe_level=0,
+                 ddbe_hf_op="haar", ddbe_nolf=0, hf_branch=False, hf_lambda=0.3,
+                 bdfr_v2=False, bdfr_ddbe=True, bdfr_wave_op="haar", bdfr_nolf=0,
                  ffusion=False, edge_fusion=False, edge_gate="spatial", edge_gamma=0.0,
                  edge_kind="rel", edge_depth=1, r50_fdf="none", fgr=False, fgr_mode="whole",
-                 fgr_pos="dec",
+                 fgr_pos="dec", fgr_cross=False, fgr_cross_diff=False, fgr_band="split",
+                 fgr_v3=False, fgr_ctx="single", fgr_gate_m=True, fgr_residual=False,
                  brp=False, brp_levels="1,2", brp_gate=False, brp_control=False,
                  fd_mfea=False, fd_fgbr=False, head_hr=False, edge_branch=False,
                  edge_fuse="none", sdf="none", sdf_tau=12.0, ds=False,
-                 dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0):
+                 dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0, dec_wrmm_nolf=0):
         super(VisionTransformer, self).__init__()
         self.num_classes = num_classes
         self.zero_head = zero_head
@@ -602,14 +625,13 @@ class VisionTransformer(nn.Module):
         # edge_op：边缘图算子，wavelet（默认，λ=0，与旧行为逐位一致）/ sobel / laplacian 等
         self.edge_in = edge_in
         self.edge_op = edge_op
-        # wavelet_basis：小波基选择实验（只作用于 edge_op=wavelet/wavelet_lam）
-        self.wavelet_basis = wavelet_basis
         self.transformer = Transformer(config, img_size, vis,
                                        in_channels=4 if edge_in else 3)
         # bdfr_v2：BDFR-Net 忠实解码器（DDBE×4，skip 融合固定 concat）
         self.bdfr_v2 = bdfr_v2
         if bdfr_v2:
-            self.decoder = DecoderCupBDFR(config, use_ddbe=bdfr_ddbe, wave_op=bdfr_wave_op)
+            self.decoder = DecoderCupBDFR(config, use_ddbe=bdfr_ddbe, wave_op=bdfr_wave_op,
+                                          nolf=bool(bdfr_nolf))
         else:
             self.decoder = DecoderCup(config, ffusion=ffusion)
         self.segmentation_head = SegmentationHead(
@@ -623,10 +645,10 @@ class VisionTransformer(nn.Module):
         # 必须最后再建：否则随机数消耗顺序改变，同 seed 的基础权重与不挂的版本不再对齐。
         if ddbe_level == 4:
             self.decoder.ddbe_all = nn.ModuleList(
-                [DDBE(c, hf_op=ddbe_hf_op) for c in config.decoder_channels])
+                [DDBE(c, hf_op=ddbe_hf_op, nolf=bool(ddbe_nolf)) for c in config.decoder_channels])
         elif ddbe_level:
             self.decoder.ddbe = DDBE(config.decoder_channels[ddbe_level - 1],
-                                     hf_op=ddbe_hf_op)
+                                     hf_op=ddbe_hf_op, nolf=bool(ddbe_nolf))
             self.decoder.ddbe_idx = ddbe_level - 1
         # hf_branch = GobletNet 式：轻量 HF 特征支 + FAM 与 skip 逐级互标定（批次 2）。
         # 高频图 H = HL+LH+HH+λ·LL 在 forward 内现算（λ 固定超参，不进 state_dict）。
@@ -684,11 +706,49 @@ class VisionTransformer(nn.Module):
         # fgr_pos（2026-11-14）：dec = 解码器四级输出（默认）；enc = R50 编码器四级
         # 主链（inline 改写后继续下采样，参数量 8C²+3C/级，四级 +11.05M）。
         if fgr and fgr_pos == 'dec':
-            from .fgr import FGR
-            # fgr_mode：whole = 单核改写 [hf,lf]（原 FGR）；band = 双零核并联分带（FBGR）
-            self.decoder.fgr_all = nn.ModuleList([
-                FGR(c, s, s, mode=fgr_mode)
-                for c, s in zip(config.decoder_channels, (28, 56, 112, 224))])
+            self.fgr_cross = bool(fgr_cross)
+            # 2026-11-30 接线修复：上面那行设在 VisionTransformer 上，只供下方 725 行
+            # 选模块类用；而前向 DecoderCup.forward:514 读的是 decoder 自己的同名属性
+            # （422 行初始化 False 后从未赋值），导致 skip 永远传不进去，Cross 退化成
+            # 自门控（raw）/ 恒等+偏置（diff）。这里补设 decoder 侧，与 fgr_v3 一致。
+            self.decoder.fgr_cross = bool(fgr_cross)
+            self.decoder.fgr_v3 = bool(fgr_v3)
+            if self.decoder.fgr_v3:
+                # v3：替代式三源门控融合；ctx 取编码器更深层（瓶颈/feat0/feat1/feat2）
+                from .fgr import FGRCrossV3
+                deep_chs = (512, config.skip_channels[0], config.skip_channels[1],
+                            config.skip_channels[2])
+                sk_chs = (config.skip_channels[0], config.skip_channels[1],
+                          config.skip_channels[2], config.decoder_channels[3])
+                self.decoder.fgr_all = nn.ModuleList([
+                    FGRCrossV3(c, d, s, s, gate_m=fgr_gate_m, ctx_mode=fgr_ctx,
+                               residual=fgr_residual, skip_channels=sk,
+                               # agg 的横向投影吃上一级 ctx，通道数按解码通道表取，
+                               # 不能假定 C//2（2026-11-30 修复 SPARC-v3-agg 首跑崩溃）
+                               prev_channels=(config.decoder_channels[i + 1]
+                                              if i + 1 < len(config.decoder_channels)
+                                              else None))
+                    for i, (c, d, s, sk) in enumerate(zip(config.decoder_channels, deep_chs,
+                                                          (28, 56, 112, 224), sk_chs))])
+            elif self.fgr_cross:
+                # FGR-Cross：hf 取 skip、lf 取解码支（DecoderCupBDFR 里 up 与 skip 在
+                # concat 前已合流，forward 只能给出 skip；lf 退化为取自融合后 x 的 LL，
+                # 语义低频仍主要由解码支携带，见 networks/fgr.py 的 FGRCross 说明）
+                from .fgr import FGRCross
+                sk_chs_x = (config.skip_channels[0], config.skip_channels[1],
+                            config.skip_channels[2], config.decoder_channels[3])
+                self.decoder.fgr_all = nn.ModuleList([
+                    FGRCross(c, s, s, mode=fgr_mode, diff=fgr_cross_diff,
+                             skip_channels=sk, require_skip=(i < config.n_skip),
+                             band=fgr_band)
+                    for i, (c, s, sk) in enumerate(zip(config.decoder_channels,
+                                                       (28, 56, 112, 224), sk_chs_x))])
+            else:
+                from .fgr import FGR
+                # fgr_mode：whole = 单核改写 [hf,lf]（原 FGR）；band = 双零核并联分带（FBGR）
+                self.decoder.fgr_all = nn.ModuleList([
+                    FGR(c, s, s, mode=fgr_mode, band=fgr_band)
+                    for c, s in zip(config.decoder_channels, (28, 56, 112, 224))])
         if fgr and fgr_pos == 'enc':
             from .fgr import FGR
             # 编码器四级实际形状（同 fdf_fem 注释）：root 112²/64 → block1 55²/256
@@ -696,7 +756,7 @@ class VisionTransformer(nn.Module):
             # 模块挂在 hybrid_model 上，forward 里 inline 改写（见 ResNetV2.forward）。
             hm = self.transformer.embeddings.hybrid_model
             hm.fgr_enc = nn.ModuleList([
-                FGR(c, hh, ww, mode=fgr_mode)
+                FGR(c, hh, ww, mode=fgr_mode, band=fgr_band)
                 for c, hh, ww in ((64, 112, 112), (256, 55, 55), (512, 28, 28), (1024, 14, 14))])
         if brp:
             # --brp（2026-11-18）：编码器分带重投影，位置消融（浅 1,2 / 深 3,4 / 四级 / +跨级门）。
@@ -776,8 +836,10 @@ class VisionTransformer(nn.Module):
 
             def _blk(c):
                 if not full:
-                    return WRDM(c, c, wave_op=dec_wrmm_op, stride=1)
-                return nn.Sequential(WRDM(c, c, wave_op=dec_wrmm_op, stride=1), MLKM(c, c))
+                    return WRDM(c, c, wave_op=dec_wrmm_op, stride=1,
+                                use_lowfreq=not dec_wrmm_nolf)
+                return nn.Sequential(WRDM(c, c, wave_op=dec_wrmm_op, stride=1,
+                                          use_lowfreq=not dec_wrmm_nolf), MLKM(c, c))
 
             self.decoder.dec_wrmm_all = nn.ModuleList([
                 _blk(c) if i in levels else nn.Identity()
@@ -789,8 +851,7 @@ class VisionTransformer(nn.Module):
             if self.edge_in:
                 # 第 4 通道：边缘图（默认 wavelet 高频重建，LL 置零），与原图同分辨率
                 x = torch.cat([x.repeat(1, 3, 1, 1),
-                               build_edge_map(x, self.edge_op,
-                                              basis=self.wavelet_basis)], dim=1)
+                               build_edge_map(x, self.edge_op)], dim=1)
             else:
                 x = x.repeat(1,3,1,1)
         x, attn_weights, features = self.transformer(x)  # (B, n_patch, hidden)

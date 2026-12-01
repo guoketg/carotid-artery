@@ -1,4 +1,7 @@
+import hashlib
+import logging
 import math
+import os
 
 import numpy as np
 import torch
@@ -130,12 +133,17 @@ def _signed_distance(gt):
     return phi / float(max(g.shape))
 
 
-def cvar_distance_tail_loss(logits, label, q=0.1, d0=10.0, cap=3.0):
+def cvar_distance_tail_loss(logits, label, q=0.1, d0=10.0, cap=3.0, d_offset=0.0):
     """距离尾部损失（CVaR-DSL）：只优化最差 q% 的「距离加权不一致」。
 
-    e(x) = |p(x) − gt(x)| · clamp(D(x)/d0, max=cap)
+    e(x) = |p(x) − gt(x)| · clamp((D(x) − d_offset)_+ / d0, max=cap)
       D = 到 GT 边界的距离（像素，|有符号距离图|）
     再对每张切片取 e 最大的 q% 的均值（CVaR），最后按 batch 平均。
+
+    d_offset（2026-11-29 新增，默认 0 逐位不变）：把距离轴平移 I 像素，只保留
+    「超出 I 之外」的错误。与 RHD 的窗口（d+ 在 I 处截断、窗口外梯度为 0）配合时，
+    0~I 由 RHD 负责、>I 由本项负责，两项作用在不相交的像素集合上，避免同一批
+    像素被重复计权（这正是 RHD×结构项叠加互覆的已知成因）。
 
     动机：HD 是 max 型泛函，而 CE / Dice / 边界加权 / 面积 / 远假阳全是 mean 型聚合，
     对尾部不敏感（阶段 0 离线验证：均值代理与 HD 的 rho=0.69~0.75，
@@ -156,7 +164,7 @@ def cvar_distance_tail_loss(logits, label, q=0.1, d0=10.0, cap=3.0):
         dist.append(np.abs(phi).astype(np.float32))
     d = torch.from_numpy(np.stack(dist)).to(prob.device).float()
 
-    e = torch.abs(prob - gt) * (d / d0).clamp(max=cap)
+    e = torch.abs(prob - gt) * (((d - float(d_offset)).clamp(min=0.0)) / d0).clamp(max=cap)
     b, h, w = e.shape
     k = max(1, int(round(h * w * float(q))))
     vals = torch.topk(e.reshape(b, -1), k, dim=1).values
@@ -187,7 +195,111 @@ def positive_distance_map_2d(x, iters=2):
     return total
 
 
-def regional_hd_loss(logits, label, term='sym', iters=6, alpha=150.0, eps=1e-6):
+def _edt_to_foreground(mask_bool, empty_value=0.0):
+    """到前景的精确欧氏距离（前景内为 0），(B,H,W) bool → (B,H,W) float32。
+
+    与 `_signed_distance` 的区别：后者是「到边界的距离」（内部也有正值），
+    这里要的是「到另一侧区域有多远」——深处正确的像素必须拿 0，否则会把
+    标注内部的像素也当成远端误差参与排序。
+
+    empty_value：该切片前景为空时的填充距离。预测侧必须给一个大值，
+    否则「什么都不预测」会让两侧距离同时为 0，损失出现平凡全局最小。
+    """
+    import numpy as np
+    from scipy import ndimage as ndi
+
+    out = np.full(mask_bool.shape, float(empty_value), dtype=np.float32)
+    for i, m in enumerate(mask_bool):
+        if m.any():
+            out[i] = ndi.distance_transform_edt(~m).astype(np.float32)
+    return out
+
+
+def _rhd_topk(prob, gt, term='sym', k=64, tau=0.5, scale=16.0, eps=1e-6,
+              shape='linear', cap=32.0):
+    """RHD 的 top-k 剖面（2026-11-30）：漏检侧与错检侧**各自**取最远 k 个像素。
+
+    与 mean / tail 三个剖面的根本差别是**分母**：
+      mean 的分母是整侧前景质量（约 1000~3000 px），tail 的分母是误差区质量，
+      两者都让「最坏那一个」只拿到 1/N 的权重；这里分母是固定的 k，
+      单个远端像素的权重是 1/k，与前景多大、误差区多宽完全无关。
+
+    与 CVaR（utils.cvar_distance_tail_loss）的三处差别：
+      1. 排序键是**纯距离** D，不是 e = |p−gt|·D。CVaR 按乘积排序，近处高置信
+         错误会挤掉真正的远端，这是 rhdcvar 四臂 rhs_far 趋零的直接成因。
+      2. 错检（FP）与漏检（FN）**分开各取 k 个**，不混在同一个榜单里竞争。
+      3. 距离**不封顶**（CVaR 的 cap=3·d0=30 px 把 30 px 外一律视为等价，
+         而 HD 恰由最远那一点决定）。
+
+    算式（两侧对称，逐像素、梯度可达任意远，不需要软腐蚀）：
+      FP 候选 = {pred>tau} ∩ {gt=0}，按 D_gt  = EDT(到标注前景) 取 top-k
+      FN 候选 = {gt=1}   ∩ {pred≤tau}，按 D_pred = EDT(到预测前景) 取 top-k
+      fp = (1/k)·Σ_{top-k} (D_gt/scale)·prob        → 压低最远错检的概率
+      fn = (1/k)·Σ_{top-k} (D_pred/scale)·(1−prob)  → 抬高最远漏检的概率
+    排序键与候选集都 detach（硬选择，同 OHEM），梯度只经由 prob 回流。
+    分母固定为 k：候选不足 k 个时损失自然变小，「错得少」本身就被奖励。
+    两侧互为护栏——只压 FP 会让预测收缩，但收缩立刻抬高 FN 侧的最远距离。
+
+    term: sym = 0.5(fp+fn)；ah = max(fp,fn)。h 不适用（本剖面已是硬尾部）。
+    返回值为「最坏 k 个误差的平均距离 / scale」，量纲是份额而非 px。
+    """
+    import numpy as np
+
+    if term not in ('sym', 'ah'):
+        raise ValueError('profile=topk 只支持 term=sym/ah，收到 %r' % (term,))
+    b, _, h, w = prob.shape
+    hard = (prob[:, 0] > tau).detach()
+    gtb = gt[:, 0] > 0
+    far_fill = float(max(h, w))
+
+    with torch.no_grad():
+        d_gt = torch.from_numpy(
+            _edt_to_foreground(gtb.detach().cpu().numpy().astype(bool))
+        ).to(prob.device)
+        d_pred = torch.from_numpy(
+            _edt_to_foreground(hard.cpu().numpy().astype(bool), empty_value=far_fill)
+        ).to(prob.device)
+        fp_mask = hard & (~gtb)
+        fn_mask = gtb & (~hard)
+
+    p1 = prob[:, 0]
+
+    def _side(dist, mask, push):
+        # 非候选位置置 -1，保证 topk 只会落在真正的误差像素上
+        key = torch.where(mask, dist, torch.full_like(dist, -1.0))
+        kk = min(int(k), h * w)
+        val, idx = torch.topk(key.reshape(b, -1), kk, dim=1)
+        hit = (val >= 0).float()                      # 候选不足 k 个时补零
+        d_sel = val.clamp(min=0.0)
+        # 距离 → 权重的形状（2026-11-30）。排序始终用纯距离 d_sel，
+        # 形状只改「入选之后罚多重」，不改「谁入选」，两者解耦。
+        r = d_sel / float(scale)
+        if shape == 'linear':
+            wgt = r
+        elif shape == 'sqrt':
+            wgt = r.sqrt()
+        elif shape == 'log':
+            wgt = torch.log1p(r)
+        elif shape == 'cap':
+            wgt = d_sel.clamp(max=float(cap)) / float(scale)
+        elif shape == 'unit':
+            wgt = torch.ones_like(r)                  # 只按距离选，罚一样重（纯 OHEM）
+        else:
+            raise ValueError('未知 topk shape %r' % (shape,))
+        push_sel = torch.gather(push.reshape(b, -1), 1, idx)
+        return (wgt * push_sel * hit).sum(dim=1) / float(kk)
+
+    fp = _side(d_gt, fp_mask, p1)
+    fn = _side(d_pred, fn_mask, 1.0 - p1)
+    per = 0.5 * (fp + fn) if term == 'sym' else torch.maximum(fp, fn)
+    valid = (gtb.reshape(b, -1).sum(dim=1) > 0).float()
+    return (per * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def regional_hd_loss(logits, label, term='sym', iters=6, alpha=150.0, eps=1e-6,
+                     gate_map=None, gate_gamma=0.0, profile='mean', p=4.0,
+                     topk=64, topk_tau=0.5, topk_scale=16.0,
+                     topk_shape='linear', topk_cap=32.0):
     """区域 Hausdorff 距离损失（#82，Guzzi et al., MLMI 2025）的 2D 实现。
 
     fp = <d+(G)>_{y}  ：预测前景里、离 GT 前景多远（extra 侧）
@@ -198,19 +310,72 @@ def regional_hd_loss(logits, label, term='sym', iters=6, alpha=150.0, eps=1e-6):
       sym = 0.5*(fp+fn)                  论文主用的 LAHsymLoss
       ah  = max(fp, fn)                  论文 LAHLoss（逐样本精确最大值）
       h   = max(smax(fp), smax(fn))      论文 LHLoss，smax 为 alpha 的 LogSumExp
+
+    profile（2026-11-28 新增，默认 mean = 论文口径，逐位不变）：
+      mean = 质量加权的**算术均值**距离（px）。分母是整侧前景质量，绝大多数像素
+              落在 GT 内部/贴边（距离 0~1），最坏一处只分到 1/N 的权重 → 对 HD 尾部不敏感。
+      tail = 尾部加权均值：r = d/I ∈ [0,1]，
+              fp = ( Σ_{误差区} w·r^p / Σ_{误差区} w )^(1/p)，误差区 = {r>0}（GT 内部不参与）。
+              值域仍是 [0,1]（相对窗口半径的份额），p=1 即「误差区上的平均距离份额」，
+              p 越大越接近「最远那一批误差离边界多远」；对远处误差的增长是超线性的
+              （128 个 1 px 贴边误差外加 20 个 12 px 误差时，读数比 mean 高约 3 倍），
+              且远端像素的 per-pixel 梯度相对贴边像素被放大 (r_far/r_near)^(p-1)。
+              代价：不再是 px 单位，权重需按份额重新定（0.1~0.3 与旧 0.5 的份额相当）。
+              注：单个孤立远端像素仍会被误差区的像素个数摊薄，这是「按质量归一」家族的
+              共性，不是实现问题。要单点主导须走 profile='topk'（固定分母 k）。
+              **勘误（2026-11-30）**：此前此处写「term=h/ah 那类 max 口径已各有负结果」，
+              该论断不成立——term=h 的 alpha 默认 150，而剖面值域只有 [0, I]（I≤6），
+              exp(v/150)≈1+v/150 使 LogSumExp 在数值上退化为算术均值（实测 I=2 时
+              相对偏差 1.2e-3、I=6 时 3.4e-3）；term=ah 是「两个均值取最大」，仍是均值。
+              故 sym/ah/h 三档**全部**是带 1/N 稀释的均值型聚合，没有一个真正测过尾部。
+    topk（2026-11-30 新增）：见 `_rhd_topk`，两侧各取最远 k 个、分母固定为 k。
     空前景样本按有效样本数归一后置 0，避免 bs 内个别空切片污染与 NaN。
     """
     prob = torch.softmax(logits, dim=1)[:, 1:2]
     gt = (label > 0).float()
     if gt.dim() == 3:
         gt = gt.unsqueeze(1)
+
+    if profile == 'topk':
+        return _rhd_topk(prob, gt, term=term, k=int(topk), tau=float(topk_tau),
+                         scale=float(topk_scale), eps=eps,
+                         shape=str(topk_shape), cap=float(topk_cap))
+
     with torch.no_grad():
         dm_gt = positive_distance_map_2d(gt, iters)
     dm_hat = positive_distance_map_2d(prob, iters)
 
     axes = (1, 2, 3)
-    fp = (dm_gt * prob).sum(dim=axes) / (prob.sum(dim=axes) + eps)
-    fn = (dm_hat * gt).sum(dim=axes) / (gt.sum(dim=axes) + eps)
+    if gate_map is None:
+        pw = prob
+        gw = gt
+    else:
+        # 门控加权版（2026-11-25）：权重 w = 1 + gamma·gate_map，只在「高频证据强且门信任」
+        # 的位置追问距离误差。两侧仍按自身加权质量归一，保持与无门版同量级。
+        if gate_map.shape[-2:] != prob.shape[-2:]:
+            gate_map = F.interpolate(gate_map, size=prob.shape[-2:],
+                                     mode='bilinear', align_corners=False)
+        wgt = 1.0 + float(gate_gamma) * gate_map.clamp(min=0.0)
+        pw = prob * wgt
+        gw = gt * wgt
+
+    if profile == 'mean':
+        fp = (dm_gt * pw).sum(dim=axes) / (pw.sum(dim=axes) + eps)
+        fn = (dm_hat * gw).sum(dim=axes) / (gw.sum(dim=axes) + eps)
+    elif profile == 'tail':
+        # 尾部加权：只在「有距离的像素」（误差区）上归一，GT 内部 r=0 的像素不参与稀释；
+        # 再取 p 次根，值域仍为 [0,1]（相对窗口半径），p=1 即「误差区上的平均距离份额」。
+        scale = float(max(1, int(iters)))
+        r_gt = (dm_gt / scale).clamp(0.0, 1.0)
+        r_hat = (dm_hat / scale).clamp(0.0, 1.0)
+        m_gt = (r_gt > 0).float()
+        m_hat = (r_hat > 0).detach().float()   # 预测侧的误差区指标牌 detach，梯度只走 r^p 的分子
+        fp = (((r_gt.pow(p) * pw).sum(dim=axes)
+               / ((m_gt * pw).sum(dim=axes) + eps)).clamp(min=0.0).pow(1.0 / float(p)))
+        fn = (((r_hat.pow(p) * gw).sum(dim=axes)
+               / ((m_hat * gw).sum(dim=axes) + eps)).clamp(min=0.0).pow(1.0 / float(p)))
+    else:
+        raise ValueError('rhd profile 必须是 mean / tail，收到 %r' % (profile,))
     if term == 'sym':
         per = 0.5 * (fp + fn)
     elif term == 'ah':
@@ -349,6 +514,53 @@ class DiceLoss(nn.Module):
         return loss / self.n_classes
 
 
+def edge_distance_map(gt_edge):
+    """GT 边缘(0/1, B×H×W) → 每个像素到最近边缘像素的欧氏距离（像素单位）。
+
+    GT 是常数，不需要可微；224² 的 EDT 单样本约 1 ms，batch 内串行在 CPU 上算。
+    与 `_signed_distance` 同一条 scipy 路径，只是这里只取"到曲线"的距离、不取符号。
+    """
+    import numpy as np
+    from scipy import ndimage as ndi
+
+    out = []
+    for g in gt_edge.detach().cpu().numpy() > 0.5:
+        # distance_transform_edt 对非零元素返回"到最近零"的距离，传 ~g 即得"到最近边缘"
+        out.append(ndi.distance_transform_edt(~g).astype(np.float32)
+                   if g.any() else np.zeros(g.shape, np.float32))
+    return torch.from_numpy(np.stack(out)).to(gt_edge.device).float()
+
+
+def edge_distance_weighted_ce(logits, gt_edge, sigma=2.0, alpha=3.0, eps=1e-6):
+    """距离加权 CE：GT 曲线邻域抬权、远处保持基准权重，仍是硬标签。
+
+    w(x) = 1 + alpha·exp(−d²/2σ²)，按 Σw 归一到加权均值：
+    与"只按 w 归一"的写法相比，量级仍与普通 CE 同阶（不会把 N/Σw≈7 的放大因子带进
+    总损失），实现上等价于"把容量向边界邻域倾斜"的加权 CE（CEL-Unet 2022 同取向）。
+
+    注意不要用软标签（y=exp(−d²/2σ²)）当目标：那要求模型输出 0.88/0.61 这类模糊
+    概率，熵下界会与硬标签 Dice 直接冲突，边缘会糊。
+    """
+    ce = F.cross_entropy(logits, gt_edge.long(), reduction='none')
+    d = edge_distance_map(gt_edge)
+    w = 1.0 + alpha * torch.exp(-0.5 * (d / sigma) ** 2)
+    has = (gt_edge.reshape(gt_edge.shape[0], -1) > 0.5).any(dim=1).float().view(-1, 1, 1)
+    return (ce * w * has).sum() / ((w * has).sum() + eps)
+
+
+def edge_distance_penalty(logits, gt_edge, sigma=2.0, eps=1e-6):
+    """距离感知的假边缘项：预测的边缘质量离 GT 曲线越远罚越重，贴线不罚。
+
+    w(x) = 1 − exp(−d²/2σ²)：d=0 处 0，d≫σ 处 →1；
+    按预测质量 sum(p) 归一到 [0,1]，不随前景面积漂移，也不奖励"全零"（分母同步缩小）。
+    """
+    prob = torch.softmax(logits, dim=1)[:, 1]
+    d = edge_distance_map(gt_edge)
+    w = 1.0 - torch.exp(-0.5 * (d / sigma) ** 2)
+    has = (gt_edge.reshape(gt_edge.shape[0], -1) > 0.5).any(dim=1).float().view(-1, 1, 1)
+    return (prob * w * has).sum() / (prob.sum() + eps)
+
+
 def calculate_metric_percase(pred, gt):
     pred[pred > 0] = 1
     gt[gt > 0] = 1
@@ -404,3 +616,272 @@ def test_single_volume(image, label, net, classes, patch_size=[256, 256], test_s
         sitk.WriteImage(img_itk, test_save_path + '/'+ case + "_img.nii.gz")
         sitk.WriteImage(lab_itk, test_save_path + '/'+ case + "_gt.nii.gz")
     return metric_list
+
+# ---------------------------------------------------------------------------
+# 2026-11-27 新增两条「非贴边像素」损失（R50+DecoderCup 上的筛选批）
+#   背景：距离图/边界带加权一族（RHD sym/ah/h、cvartail、DL、Kervadec Boundary）
+#   在 R50+DecoderCup 上幅度都在门槛以下，且与 DDBE(lapf) 叠加互覆（中南
+#   91.65/0.132/0.57 对 DDBE 单挂 92.009/0.12565/0.5471）。要让损失与 DDBE
+#   可加，必须换到另一个统计量上：全局形状（本文件 moment_shape_loss）或
+#   容差带内的表面重合（band_dice_loss）。两者都不再压同一批贴边像素。
+# ---------------------------------------------------------------------------
+def _shape_stats(mask, eps=1e-6):
+    """软掩膜的形状统计量：(质量, 质心u, 质心v, muu, muv, mvv)。
+
+    坐标归一化到 [0,1]（u = 行, v = 列），因此质心位移与二阶矩都无量纲，
+    换分辨率、换中心都不用改权重。mask 是 (B,H,W) 的前景概率或 0/1 GT。
+    """
+    B, H, W = mask.shape
+    u = torch.arange(H, device=mask.device, dtype=mask.dtype).view(1, H, 1) / max(1.0, H - 1.0)
+    v = torch.arange(W, device=mask.device, dtype=mask.dtype).view(1, 1, W) / max(1.0, W - 1.0)
+    m = mask.sum(dim=(1, 2))
+    mu = (mask * u).sum(dim=(1, 2)) / (m + eps)
+    mv = (mask * v).sum(dim=(1, 2)) / (m + eps)
+    du = u - mu.view(B, 1, 1)
+    dv = v - mv.view(B, 1, 1)
+    muu = (mask * du * du).sum(dim=(1, 2)) / (m + eps)
+    muv = (mask * du * dv).sum(dim=(1, 2)) / (m + eps)
+    mvv = (mask * dv * dv).sum(dim=(1, 2)) / (m + eps)
+    return m, mu, mv, muu, muv, mvv
+
+
+def moment_shape_loss(logits, label, w_mass=0.5, w_cent=0.3, w_shape=0.2,
+                      eps=1e-6, cap=2.0):
+    """全局形状矩匹配损失（面积 / 质心 / 二阶中心矩），全部在软概率上算。
+
+    三项都是无量纲相对误差，且各自截断在 cap（默认 2.0），空 GT 样本跳过：
+        l_mass  = huber((A_p - A_g) / A_g)                       （相对面积，大误差线性增长）
+        l_cent  = min(cap, |c_p - c_g|^2 / (muu_g + mvv_g))      （位移相对目标自身尺寸）
+        l_shape = min(cap, Σ(m_p - m_g)^2 / (muu_g + mvv_g)^2)   （二阶矩按尺寸平方归一）
+    归一化的关键：muv 在对称形状上约等于 0，若按组分做相对差不稳定；这里统一用
+    目标的尺寸平方 (muu_g+mvv_g)^2 作分母，换形状、换尺度都不炸。
+    设计意图：HD 尾部常由「孤立小块把面积/质心拽走」造成，区域项与距离项都只处罚
+    错分像素本身，谁也不约束这个全局量；DDBE 改的是解码器高频分量，与形状统计
+    完全不重叠，因此这是与 DDBE 可加性最干净的一条候选。
+    """
+    prob = torch.softmax(logits, dim=1)[:, 1]
+    gt = (label > 0).float()
+    if gt.dim() == 4:
+        gt = gt[:, 0]
+    if gt.shape[-2:] != prob.shape[-2:]:
+        gt = F.interpolate(gt.unsqueeze(1), size=prob.shape[-2:], mode='nearest').squeeze(1)
+    m_p, mu_p, mv_p, uu_p, uv_p, vv_p = _shape_stats(prob, eps)
+    m_g, mu_g, mv_g, uu_g, uv_g, vv_g = _shape_stats(gt, eps)
+
+    size_g = (uu_g + vv_g).clamp_min(1e-4)
+    r_mass = (m_p - m_g) / (m_g + eps)
+    l_mass = torch.clamp(r_mass, -5.0, 5.0)
+    l_mass = torch.where(l_mass.abs() <= 1.0, l_mass.pow(2), 2.0 * l_mass.abs() - 1.0)
+    l_cent = (((mu_p - mu_g).pow(2) + (mv_p - mv_g).pow(2)) / size_g).clamp(max=cap)
+    l_shape = (((uu_p - uu_g).pow(2) + (vv_p - vv_g).pow(2)
+                + 2.0 * (uv_p - uv_g).pow(2)) / size_g.pow(2)).clamp(max=cap)
+    per = w_mass * l_mass.clamp(max=cap) + w_cent * l_cent + w_shape * l_shape
+    valid = (m_g > 0.5).float()
+    return (per * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def band_dice_loss(logits, label, tau=2, eps=1e-6):
+    """轮廓带 Dice（boundary-IoU 的软版本），只在 GT 轮廓 tau 像素带内严格计分。
+
+    带内 GT 前景与背景各约一半，指标等价于「预测前景与 GT 前景在轮廓带的 IoU」：
+        l = 1 - (2·Σ(p·g·B) + eps) / (Σ(p·B) + Σ(g·B) + eps)
+    带外的误差不计（交给区域项）：梯度只落在轮廓带，不碰远处像素、也不碰全局
+    面积，因此与 DDBE(lapf) 的作用面不重叠。注意它带内要求判对（不是「只要落
+    tau 内就算对」的 surface-Dice 容差口径），tau 只决定计分带的宽度。
+    """
+    prob = torch.softmax(logits, dim=1)[:, 1]
+    gt = (label > 0).float()
+    if gt.dim() == 4:
+        gt = gt[:, 0]
+    if gt.shape[-2:] != prob.shape[-2:]:
+        gt = F.interpolate(gt.unsqueeze(1), size=prob.shape[-2:], mode='nearest').squeeze(1)
+    k = 2 * int(tau) + 1
+    dil = F.max_pool2d(gt.unsqueeze(1), k, 1, k // 2).squeeze(1)
+    ero = 1.0 - F.max_pool2d(1.0 - gt.unsqueeze(1), k, 1, k // 2).squeeze(1)
+    band = (dil - ero).clamp(0.0, 1.0)
+    num = 2.0 * (prob * gt * band).sum(dim=(1, 2)) + eps
+    den = (prob * band).sum(dim=(1, 2)) + (gt * band).sum(dim=(1, 2)) + eps
+    per = 1.0 - num / den
+    valid = (gt.sum(dim=(1, 2)) > 0).float()
+    return (per * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+# ============================================================================
+# 2026-11-28 新增：三项「文献族」附加损失（R50 上找稳定增益的第三轮）
+#   ① Poly-1（Leng et al., ICLR 2022）           ε·(1 − p_t)
+#   ② 软周长匹配（Perimeter loss, MIDL/OpenReview） ((P̂ − P_gt)/P_gt)^2
+#   ③ 边缘梯度对齐（ShapeField npj 2025 / FocusSDF 2025） 1 − |cos(∇p, ∇I)|
+#
+# 三项都只读 logits / label / image，不改变主损失的结构与权重，属于「挂在主损失
+# 之外」的加项；权重全部由命令行显式给出，默认 0（逐位不变）。
+#
+# 为什么选这三族（相对已有负结果）：
+#   · 逐像素重加权（focal / 边界带 / CVaR / 距离图）在预训练 R50 上已 32 条 run 全负，
+#     它们改的是「谁被罚得更重」，梯度方向与 Dice 高度共线（cos=0.64）。
+#   · ① 改的是置信度分布本身（PolyLoss 在 ImageNet-21K 预训练骨干上仍有正向读数）；
+#   · ② 改的是形状整体量（周长），压的是毛刺而非逐点位移；
+#   · ③ 引入的是图像自身的梯度方向作为监督信号，是唯一「带新信息」的一条，
+#     与「39/40 难例是强边上贴错位置」的诊断直接对应。
+# ============================================================================
+
+def _label_prob_pair(logits, label):
+    """返回 (两通道概率, 前景张量[B,1,H,W])；label 兼容 one-hot 与单通道。"""
+    prob = torch.softmax(logits, dim=1)
+    gt = label.float()
+    if gt.dim() == 4 and gt.shape[1] > 1:
+        fg = gt[:, 1:2]
+    elif gt.dim() == 4:
+        fg = gt[:, 0:1]
+    else:
+        fg = gt.unsqueeze(1)
+    return prob, fg
+
+
+def poly1_term(logits, label, eps=1.0):
+    """Poly-1：ε·(1 − p_t)。p_t 为目标类的预测概率，值域 [0, ε]，贴正确时趋 0。"""
+    prob, fg = _label_prob_pair(logits, label)
+    pt = prob[:, 1:2] * fg + prob[:, 0:1] * (1.0 - fg)
+    return float(eps) * (1.0 - pt).mean()
+
+
+def _tv_perimeter(m):
+    """软周长：概率图的水平/垂直总变差，单位像素；与二值轮廓周长同一算子、同一量纲。"""
+    dims = tuple(range(1, m.ndim))
+    dx = (m[..., :, 1:] - m[..., :, :-1]).abs().sum(dim=dims)
+    dy = (m[..., 1:, :] - m[..., :-1, :]).abs().sum(dim=dims)
+    return dx + dy
+
+
+def perimeter_match_loss(logits, label, eps=1e-6):
+    """预测软周长与标注周长的相对平方误差（逐例算、再取均值）。
+
+    与逐点距离项的区别：它只约束「形状该有多长」，不指定每个点该往哪走，
+    因此不会与 Dice 的梯度方向共线，压的是毛刺与断裂。
+    """
+    prob, fg = _label_prob_pair(logits, label)
+    pp = _tv_perimeter(prob[:, 1:2])
+    pg = _tv_perimeter(fg)
+    rel = (pp - pg) / (pg.clamp(min=1.0) + eps)
+    return (rel * rel).mean()
+
+
+def _sobel_xy(m):
+    kx = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]],
+                      device=m.device, dtype=m.dtype).view(1, 1, 3, 3)
+    ky = kx.transpose(-1, -2).contiguous()
+    p = F.pad(m, (1, 1, 1, 1), mode='replicate')
+    return F.conv2d(p, kx, groups=1), F.conv2d(p, ky, groups=1)
+
+
+def edge_gradient_align_loss(logits, image, smooth=1, eps=1e-6):
+    """边缘梯度对齐：让预测的概率梯度方向与图像梯度方向共线（正负不限）。
+
+    图像侧先做 3×3 均值平滑（超声散斑的空间相关噪声会污染单像素梯度），
+    再取 Sobel 梯度；权重是图像梯度幅值本身（不设阈值，避免再引一个超参），
+    所以「强边上的方向不一致」自动被放大，「平坦区」自动被忽略。
+    cos 取绝对值：斑块边界可能是亮到暗，也可能是暗到亮，两侧极性都合法。
+    值域 [0, 2]，方向完全一致时为 0。
+    """
+    prob = torch.softmax(logits, dim=1)[:, 1:2]
+    img = image.mean(dim=1, keepdim=True) if image.shape[1] > 1 else image
+    if int(smooth) > 0:
+        # 两侧必须同尺度平滑：只平滑图像会把「图像边 3px 宽、预测边 1px 锐」误判成方向不一致，
+        # 从而产生一个与位置无关的常数底噪，并持续把预测边往「变糊」的方向推。
+        img = F.avg_pool2d(img, 3, 1, 1)
+        prob = F.avg_pool2d(prob, 3, 1, 1)
+    if img.shape[-2:] != prob.shape[-2:]:
+        img = F.interpolate(img, size=prob.shape[-2:], mode='bilinear', align_corners=False)
+    gx, gy = _sobel_xy(img)
+    mag = torch.sqrt(gx * gx + gy * gy + eps)
+    w = mag / (mag.mean(dim=(1, 2, 3), keepdim=True) + eps)
+    px, py = _sobel_xy(prob)
+    pm = torch.sqrt(px * px + py * py + eps)
+    cos = (px * gx + py * gy).abs() / (pm * mag + eps)
+    per = (w * (1.0 - cos)).sum(dim=(1, 2, 3)) / (w.sum(dim=(1, 2, 3)) + eps)
+    return per.mean()
+
+
+# ---------------------------------------------------------------------------
+# 路径长度护栏
+#
+# Windows 单条路径上限 260 字符。快照目录名由参数逐段拼接，长组合（rhd 调度、
+# bl 调度、hyb、topk 等）叠到 175 字符时，全路径已经 219，再加子项
+# "/log/events.out.tfevents.<时间戳>.<主机名>"（约 45 字符）就越界：tensorboardX
+# 能建出目录，但开 events 文件时抛 FileNotFoundError，整条臂启动即崩。
+#
+# 只有转绝对路径不够（那只折掉 '..'，长度照样顶线）。这里做三件事：
+#   1) 目录全路径压进预算（PATH_BUDGET），超了才截断，截断用哈希保证唯一；
+#   2) 建目录失败时改用 Windows 扩展长度前缀 '\\?\' 重试；
+#   3) 张量板写入三级降级，最差退化成空写入器 —— 训练不因日志落盘失败而中断。
+# ---------------------------------------------------------------------------
+PATH_BUDGET = 200
+
+
+def _ext_path(p):
+    """给绝对路径加 Windows 扩展长度前缀，绕开 MAX_PATH。"""
+    p = os.path.abspath(p)
+    if os.name != 'nt' or p.startswith('\\\\?\\'):
+        return p
+    return '\\\\?\\UNC' + p[1:] if p.startswith('\\\\') else '\\\\?\\' + p
+
+
+def makedirs_long(p):
+    """建目录：先常规方式，失败再走扩展长度前缀。"""
+    try:
+        os.makedirs(p, exist_ok=True)
+    except OSError:
+        os.makedirs(_ext_path(p), exist_ok=True)
+
+
+def shorten_dir_path(path, budget=PATH_BUDGET, verbose=True):
+    """把过长的快照目录路径压进字符预算。
+
+    只有超预算才动手：保留头部（宿主/数据/协议，一眼能认出是哪条臂）与尾部
+    （模块标记，例如 rhd64s、blschlinear），中间换成 8 位名字哈希，唯一性由哈希
+    保证；未超预算的路径原样返回，因此普通臂的目录名不会变。
+    """
+    ap = os.path.abspath(path)
+    if len(ap) <= budget:
+        return ap
+    parent, base = os.path.split(ap)
+    room = budget - len(parent) - 1
+    if room < 30:
+        # 父目录本身就吃掉预算：只能整体压成 短名~哈希
+        digest = hashlib.md5(base.encode('utf-8')).hexdigest()[:8]
+        newbase = base[:max(8, room - 9)].rstrip('_-~') + '~' + digest
+    else:
+        digest = hashlib.md5(base.encode('utf-8')).hexdigest()[:8]
+        tail = min(60, max(12, room // 3))
+        head = room - tail - 10            # '~' + 8 位哈希 + '_'
+        if head < 16:
+            head = 12
+            tail = max(6, room - head - 10)
+        newbase = (base[:head].rstrip('_-~') + '~' + digest + '_'
+                   + base[-tail:].lstrip('_-~'))
+    out = os.path.join(parent, newbase[:room])
+    if verbose:
+        logging.warning('[path] 快照目录名过长 %d 字符，已压到 %d：%s',
+                        len(ap), len(out), os.path.basename(out))
+    return out
+
+
+class _NullWriter(object):
+    """张量板兜底：任何写盘失败都不该中断训练。"""
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+def open_summary_writer(log_dir):
+    """开张量板，三级降级：常规 → 扩展长度前缀 → 空写入器。"""
+    from tensorboardX import SummaryWriter
+
+    makedirs_long(log_dir)
+    for candidate in (log_dir, _ext_path(log_dir)):
+        try:
+            return SummaryWriter(candidate)
+        except Exception as exc:  # 名字过长、权限、磁盘满都在这一层兜住
+            logging.warning('[tb] SummaryWriter 打不开 %s（%s），尝试降级', candidate, exc)
+    logging.warning('[tb] 本轮不写张量板，训练继续')
+    return _NullWriter()
+

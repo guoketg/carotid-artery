@@ -8,8 +8,8 @@ import torch
 import torch.backends.cudnn as cudnn
 from networks.vit_seg_modeling import VisionTransformer as ViT_seg
 from networks.vit_seg_modeling import CONFIGS as CONFIGS_ViT_seg
-from networks.wavelet import WAVELET_BASES
 from trainer import trainer_synapse
+from utils import shorten_dir_path, makedirs_long
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--root_path', type=str,
@@ -34,18 +34,16 @@ parser.add_argument('--batch_size', type=int,
                     default=8, help='batch_size per gpu')
 parser.add_argument('--grad_accum', type=int, default=1,
                     help='梯度累积步数；等效 batch = batch_size * grad_accum（显存进入换页区时用）')
-parser.add_argument('--use_wavelet', type=int, default=0,
-                    help='1 = build 3 channels (raw / wavelet denoised / detail energy)')
 parser.add_argument('--fusion', type=str, default='none', choices=['none', 'se', 'cross'],
                     help='feature fusion between main and wavelet branch')
 parser.add_argument('--arch', type=str, default='baseline',
-                    choices=['baseline', 'dual', 'split', 'unet', 'xnet', 'gobletnet', 'wmren', 'ccfr',
+                    choices=['baseline', 'dual', 'split', 'unet', 'gobletnet', 'wmren', 'ccfr',
                              'fdfunet', 'weaveseg'],
                     help='baseline = R50 + DecoderCup【默认 ResNet50 宿主，须显式写 --vit_layers 0】；'
                          '--vit_layers>=1 即完整 TransUNet【已封存，需 --allow_legacy_tu 1】/ '
                          'dual = 双骨干交错 + 四级双向融合 (D11) / '
                          'split = 局部(R50)与全局(ViT-B/16)彻底分离、14² 单点融合 / '
-                         'unet|xnet|gobletnet = 纯卷积复现网络（各自独立训练，与 baseline 互不混用）/ '
+                         'unet|gobletnet = 纯卷积复现网络（各自独立训练，与 baseline 互不混用）/ '
                          'ccfr = ESWA-D-25-34301 两阶段复现（EA-Net + rectified flow 精修）/ '
                          'fdfunet = Neural Networks 2024 多尺度频率滤波网络复现（UNet* + DRDAC + FEM）')
 parser.add_argument('--unet_style', type=str, default='plain', choices=['plain', 'res'],
@@ -101,14 +99,9 @@ parser.add_argument('--main_input', type=str, default='raw', choices=['raw', 'll
 parser.add_argument('--edge_in', type=int, default=0,
                     help='1 = 边缘特征融合·输入级：stem 多吃一张边缘图（baseline 拼到 3 通道后；unet 拼到 1 通道后）')
 parser.add_argument('--edge_op', type=str, default='wavelet',
-                    choices=['wavelet', 'wavelet_lam', 'energy', 'sobel', 'laplacian'],
+                    choices=['wavelet', 'wavelet_lam'],
                     help='输入级边缘图算子（--arch unet/baseline 且 --edge_in 1 时可换）：'
-                         'wavelet = Haar 高频 IDWT 重建 / wavelet_lam = 再加 λ·LL 回灌 / '
-                         'energy = 细节能量图 / sobel / laplacian')
-parser.add_argument('--wavelet_basis', type=str, default='haar', choices=list(WAVELET_BASES),
-                    help='小波基选择实验（只作用于 --edge_op wavelet / wavelet_lam）：'
-                         'haar / db2 / db4 / sym4 / coif1 / bior1.5；分解级数、对数域、'
-                         'LL 置零与标准化口径全部不变，只换滤波器组')
+                         'wavelet = Haar 高频 IDWT 重建 / wavelet_lam = 再加 λ·LL 回灌')
 parser.add_argument('--ddbe', type=int, default=0,
                     help='1~3 = 解码器第 N 级输出（28/56/112/224，level3=112×112/64ch）挂 BDFR-Net 式 DDBE；'
                          '4 = 四级全挂 DDBE×4（BDFR-Net 完整版）；0 = 关（仅 baseline）')
@@ -119,9 +112,16 @@ parser.add_argument('--bdfr_v2', type=int, default=0,
 parser.add_argument('--bdfr_ddbe', type=int, default=1,
                     help='--bdfr_v2 1 时是否启用 DDBE 块；论文 Eq.1 里 ECA 是 DDBE 的第一步，'
                          '两者绑定（0 = DDBE 与 ECA 一起去掉，只剩 concat 解码器）')
-parser.add_argument('--bdfr_wave_op', type=str, default='haar', choices=['haar', 'lap', 'pyr'],
+parser.add_argument('--bdfr_wave_op', type=str, default='haar', choices=['haar', 'lap', 'lapf'],
                     help='--bdfr_v2 1 时 DDBE 内 HF/LF 的分解基：haar（论文原版）/ lap（单尺度拉普拉斯）/ '
-                         'pyr（多尺度拉普拉斯金字塔）')
+                         'lapf（全分辨率拉普拉斯卷积，跳过 Eq.3 的转置卷积，'
+                         '必须配 --bdfr_nolf 1）')
+parser.add_argument('--bdfr_nolf', type=int, default=0,
+                    help='--bdfr_v2 1 时去掉 Eq.4 的低频支（LL 不参与，Eq.6 退化为 HF⊕CTX）；'
+                         '2026-11-24 起本项目低频一律去掉，正式臂默认 1')
+parser.add_argument('--ddbe_nolf', type=int, default=0,
+                    help='--ddbe N 时去掉 DDBE 的 LF 支（lf_in/lf_bn/lf_ca 不建，fuse 3C→2C），'
+                         '与 --dec_wrmm_nolf 同口径；2026-11-24 起本项目低频一律去掉')
 parser.add_argument('--ffusion', type=int, default=0,
                     help='1 = 解码器每个 skip 融合点换成 FreqFusion（NeurIPS 2024，'
                          'ALPF+offset+AHPF，Eq.6–13；仅 --arch baseline，不与 --bdfr_v2 同开）')
@@ -208,6 +208,23 @@ parser.add_argument('--bl_w', type=float, default=5.0,
                          '离线上 L_B≈0.07（GT 距离图按边长归一）而 0.5CE+0.5Dice≈0.7，'
                          'w=5 使该项与 Dice 同量级；论文原文用 α 由 0 递增的调度，'
                          '本项目无调度机制，改用固定等量级权重，不做扫参')
+parser.add_argument('--bl_base', type=str, default='ce_dice', choices=['ce_dice', 'bce_dice_sum'],
+                    help='--loss boundary 的基础项口径。ce_dice = 0.5CE+0.5Dice（历史 200ep 口径）；'
+                         'bce_dice_sum = A0 基线（BCE+Dice 各 1.0）。'
+                         '2026-11-27 新增：A0 上跑 Boundary 必须用 bce_dice_sum，'
+                         '否则主项只有基线一半、边界项相对权重翻倍，不能与 A0 基线单变量对比')
+parser.add_argument('--bl_sched', type=str, default='const', choices=['const', 'linear', 'cosine'],
+                    help='Boundary 项动态权重（2026-11-27，导师要求「起始小、末段大」）：'
+                         'const = 全程 --bl_w1（历史口径）；linear/cosine = 从 --bl_ramp_start 起、'
+                         '在 --bl_ramp_frac 比例的 epoch 内由 --bl_w0 升到 --bl_w1')
+parser.add_argument('--bl_w0', type=float, default=0.0,
+                    help='--bl_sched linear/cosine 的起始权重（占 epoch 比例 0 = 纯区域损失起步）')
+parser.add_argument('--bl_w1', type=float, default=5.0,
+                    help='--bl_sched linear/cosine 的末端权重；const 下与 --bl_w 等价')
+parser.add_argument('--bl_ramp_start', type=float, default=0.0,
+                    help='权重开始上升的 epoch 比例（0~1，0 = 第一轮就升）')
+parser.add_argument('--bl_ramp_frac', type=float, default=0.7,
+                    help='权重从 w0 升到 w1 所占的 epoch 比例（0~1，0.7 = 第 70%% 处到满权）')
 parser.add_argument('--far_margin', type=int, default=10,
                     help='损失 A(farfp)：远处假阳性的 GT 膨胀 margin（像素）')
 parser.add_argument('--bnd_eps', type=float, default=0.25,
@@ -221,7 +238,8 @@ parser.add_argument('--fds', type=int, default=0,
 parser.add_argument('--loss', type=str, default='ce_dice',
                     choices=['ce_dice', 'ce_dice46', 'ce_dice_unc', 'weave5', 'weave4',
                              'bce_wiou', 'bce_iou_dice', 'focal', 'tversky', 'boundary',
-                             'farfp', 'bndsoft', 'cvartail', 'rhd', 'sw', 'bce_dice', 'bce_dice_sum'],
+                             'mom', 'bdice', 'farfp', 'bndsoft', 'cvartail', 'rhd', 'rhdcvar', 'sw',
+                             'bce_dice', 'bce_dice_sum'],
                     help='ce_dice = 0.5CE+0.5Dice（§0 口径）；ce_dice46 = 论文 Eq.(14) 的 0.4CE+0.6Dice；'
                          'ce_dice_unc = Kendall 同方差不确定性加权 CE+Dice（初值等价 0.5/0.5，额外对照）；'
                          'weave5 = WeaveSeg Eq.(12) 五项损失 1.0Mask+0.5L_fg+0.5L_bg+0.3L_tri+1.0L_uncert；'
@@ -233,7 +251,10 @@ parser.add_argument('--loss', type=str, default='ce_dice',
                          'bl_w 默认 5.0 按初始量级标定；均为 §0 其余口径不变）；'
                          'farfp = 0.5CE+0.5Dice+far_w·远处假阳性（对准 HD 尾部）；'
                          'bndsoft = 边界带软标签 CE + 硬 Dice（降低低可分辨带的监督强度）；'
-                         'rhd = 0.5CE+0.5Dice+rhd_w·区域 Hausdorff 距离项（#82，对两侧距离剖面回传）')
+                         'rhd = 0.5CE+0.5Dice+rhd_w·区域 Hausdorff 距离项（#82，对两侧距离剖面回传）；'
+                         'mom = A0 基础项 + mom_w·全局形状矩匹配（面积/质心/二阶矩，2026-11-27）；'
+                         'bdice = A0 基础项 + bdice_w·容差带边界 Dice（只在 GT 轮廓 tau 带内算，'
+                         'boundary-IoU 软版，2026-11-27）')
 parser.add_argument('--sw_mode', type=str, default='', choices=['', 'echo', 'cnr', 'both',
                     'cluster_slice', 'cluster_patient'],
                     help='配合 --loss sw：样本级损失权重的来源。'
@@ -250,6 +271,20 @@ parser.add_argument('--tl_q', type=float, default=0.1,
                     help='cvartail 的 CVaR 分位比例（0.1 = 最差 10%% 像素；1.0 退化为均值型）')
 parser.add_argument('--tl_area_w', type=float, default=0.05,
                     help='cvartail 的面积一致性项权重（对齐预测与标签的前景面积，抑制 DeltaArea 漂移）')
+parser.add_argument('--tl_base', type=str, default='ce_dice', choices=['ce_dice', 'bce_dice_sum'],
+                    help='cvartail 的基础项口径（2026-11-29）：ce_dice = 历史 0.5CE+0.5Dice；'
+                         'bce_dice_sum = A0 口径（BCE+Dice 各 1.0），用于「A0 基线 → +cvartail」'
+                         '单变量对照（与 --rhd_base 同一套处理）')
+parser.add_argument('--hyb_w_in', type=float, default=0.65,
+                    help='rhdcvar 的窗口内 RHD tail 项权重（默认 0.65：探针 rho_in≈0.37 下约 24 个百分点的梯度份额）')
+parser.add_argument('--hyb_w_far', type=float, default=0.07,
+                    help='rhdcvar 的窗口外 CVaR 项权重（距离轴 > hyb_iters 的错误，q=hyb_q）')
+parser.add_argument('--hyb_iters', type=int, default=16,
+                    help='rhdcvar 的距离分界 I（= RHD 的腐蚀步数 = CVaR 的距离偏移），两窗口以 I 为界')
+parser.add_argument('--hyb_p', type=float, default=1.0,
+                    help='rhdcvar 的窗口内 tail 聚合阶数 p（1 = 误差区均距，越大越贴最远点）')
+parser.add_argument('--hyb_q', type=float, default=0.02,
+                    help='rhdcvar 的窗口外 CVaR 分位数 q（0.02 ≈ 千像素级 top-k，避开 q=0.1 的边界稀释）')
 parser.add_argument('--rhd_term', type=str, default='sym', choices=['sym', 'ah', 'h'],
                     help='rhd 的组合方式（对应 #82 官方 LAHsymLoss / LAHLoss / LHLoss）：'
                          'sym = 两侧归一化距离能量的均值（论文主用）；'
@@ -261,9 +296,69 @@ parser.add_argument('--rhd_iters', type=int, default=6,
                          'I 即为可感知的最大距离，超过 I 的距离被截断）')
 parser.add_argument('--rhd_alpha', type=float, default=150.0,
                     help='rhd_term=h 时 LogSumExp 的温度（论文默认 150）')
+parser.add_argument('--rhd_profile', type=str, default='mean', choices=['mean', 'tail', 'topk'],
+                    help='距离项的聚合方式（2026-11-28）：mean = 论文的算术均值（默认，逐位不变）；'
+                         'tail = p 范数聚合，由最远的那批误差像素主导，值域 [0,1]（相对窗口半径），'
+                         '配套 --rhd_w 需放大到 0.1~0.2 才与旧 0.5 份额相当；'
+                         'topk（2026-11-30）= 漏检/错检两侧各取最远 k 个像素、分母固定为 k，'
+                         '彻底去掉 1/N 稀释，排序键为纯精确距离且不封顶')
+parser.add_argument('--rhd_topk', type=int, default=64,
+                    help='--rhd_profile topk 每侧取的像素个数 k（分母也是 k）')
+parser.add_argument('--rhd_topk_tau', type=float, default=0.5,
+                    help='--rhd_profile topk 划分错检/漏检候选集的硬阈值')
+parser.add_argument('--rhd_topk_scale', type=float, default=16.0,
+                    help='--rhd_profile topk 的距离归一尺度（px）；SPARC 标注半宽约 19 px，'
+                         '取 16 使损失量级为 O(1) 份额，配套 --rhd_w 建议 0.1~0.3')
+parser.add_argument('--rhd_topk_shape', type=str, default='linear',
+                    choices=['linear', 'sqrt', 'log', 'cap', 'unit'],
+                    help='topk 入选后「距离→惩罚权重」的形状（排序始终用纯距离，两者解耦）：'
+                         'linear = d/scale（默认）；sqrt/log = 次线性，压远端梯度；'
+                         'cap = 距离封顶 --rhd_topk_cap；unit = 入选后等权（纯 OHEM，'
+                         '用于把「选谁」与「罚多重」两个机制拆开归因）')
+parser.add_argument('--rhd_topk_cap', type=float, default=32.0,
+                    help='--rhd_topk_shape cap 的距离上限（px）')
+parser.add_argument('--rhd_sched', type=str, default='const',
+                    choices=['const', 'linear', 'cosine'],
+                    help='rhd 项权重的时程（复用 boundary 的同一套曲线）：'
+                         'const = 全程 --rhd_w（历史口径，逐位不变）；'
+                         'linear/cosine = 从 --rhd_ramp_start 起、在 --rhd_ramp_frac '
+                         '比例的 epoch 内由 --rhd_w0 升到 --rhd_w1')
+parser.add_argument('--rhd_w0', type=float, default=0.0,
+                    help='--rhd_sched 非 const 时的起始权重')
+parser.add_argument('--rhd_w1', type=float, default=-1.0,
+                    help='--rhd_sched 非 const 时的末端权重（-1 = 取 --rhd_w）')
+parser.add_argument('--rhd_ramp_start', type=float, default=0.0,
+                    help='权重开始上升的 epoch 比例，[0,1]')
+parser.add_argument('--rhd_ramp_frac', type=float, default=0.7,
+                    help='权重上升占用的 epoch 比例，(0,1]')
+parser.add_argument('--rhd_p', type=float, default=4.0,
+                    help='--rhd_profile tail 的 Lp 指数 p（1 = 退回均值，→∞ = 最大值）')
+parser.add_argument('--poly_eps', type=float, default=0.0,
+                    help='Poly-1 附加项权重 ε（Leng et al., ICLR 2022）：ε·(1−p_t)，默认 0 关闭')
+parser.add_argument('--perim_w', type=float, default=0.0,
+                    help='软周长匹配项权重（预测周长 vs 标注周长的相对平方误差），默认 0 关闭')
+parser.add_argument('--edge_grad_w', type=float, default=0.0,
+                    help='边缘梯度对齐项权重（1−|cos(∇p,∇I)|，按图像梯度幅值加权），默认 0 关闭')
+parser.add_argument('--edge_grad_smooth', type=int, default=1,
+                    help='边缘梯度对齐前对图像做 3×3 均值平滑的次数（0 = 不平滑，超声散斑下不建议）')
 parser.add_argument('--rhd_base', type=str, default='ce_dice', choices=['ce_dice', 'bce_dice_sum'],
                     help='--loss rhd 的基础项口径：ce_dice = 历史 0.5CE+0.5Dice；'
                          'bce_dice_sum = A0 口径（BCE+Dice 各 1.0），用于「A0 基线 → +RHD」单变量对照')
+parser.add_argument('--rhd_gate', type=int, default=0,
+                    help='门控加权区域 HD 项（2026-11-25）：只用 --loss rhd + --fgr 1 时可开；'
+                         '权重 w = 1 + gamma·归一化(FGR 门控高频响应)，让距离项只在'
+                         '「高频证据强且门信任」的位置追问边界误差，抑制在模糊/散斑区硬锐化')
+parser.add_argument('--rhd_gate_gamma', type=float, default=1.0,
+                    help='门控加权强度 gamma（0 = 退化回原 RHD）')
+parser.add_argument('--mom_w', type=float, default=1.0,
+                    help='mom 损失权重（2026-11-27）：形状矩项 = 0.5·面积 + 0.3·质心 + 0.2·二阶矩，'
+                         '三项都是无量纲相对误差，初始量级约 0.05~0.2，故默认 1.0 与区域项同量级')
+parser.add_argument('--bdice_w', type=float, default=0.5,
+                    help='bdice 损失权重（2026-11-27）：容差带边界 Dice 的 1-dice 值初始约 0.3~0.5，'
+                         '故 0.5 时与 1.0 量级的区域项同为百量级梯度')
+parser.add_argument('--bdice_tau', type=int, default=2,
+                    help='bdice 的容差半径（像素）：GT 轮廓内外各 tau 像素组成计分带；'
+                         'tau=1 等价 3x3 内外环，tau=2 容忍标注抖动')
 parser.add_argument('--fdfunet_variant', type=str, default='full', choices=['full', 'unetstar'],
                     help='full = 完整 FDFUNet（DRDAC + MFDF + ASCA）；unetstar = 论文同构基线 UNet*')
 parser.add_argument('--fdfunet_ablate', type=str, default='',
@@ -279,9 +374,8 @@ parser.add_argument('--wmren_ablate', type=str, default='',
                          'no_wave = WRDM 只留残差支；'
                          'no_gate = 去掉 Eq.(4)(5) 的 softmax 软加权；'
                          'no_mlkm = WRMM 去掉多尺度大核；no_rem = REM 退化为 Concat+1×1')
-parser.add_argument('--wmren_wave_op', type=str, default='haar', choices=['haar', 'lap', 'pyr'],
-                    help='WMREN 的 WRDM 高频分解算子：haar（默认）/ lap（§1.12 拉普拉斯算子替换）/ '
-                         'pyr（拉普拉斯金字塔：3 个真实尺度、保留符号，§1.12 的正统多尺度臂）')
+parser.add_argument('--wmren_wave_op', type=str, default='haar', choices=['haar', 'lap'],
+                    help='WMREN 的 WRDM 高频分解算子：haar（默认）/ lap（§1.12 拉普拉斯算子替换）')
 parser.add_argument('--wmren_no_wave', type=int, default=0,
                     help='1 = WRDM 去掉左支小波（只留残差支）；可与 --wmren_ablate unet_dec 叠加，'
                          '用于在 K2 宿主上做「小波支整体值多少」控制臂')
@@ -310,12 +404,12 @@ parser.add_argument('--wmren_dec_wrmm', type=int, default=0, choices=[0, 1, 2, 3
                          '2 = 只挂浅两级（112²/128、224²/64）；3 = 只挂 224²/64。'
                          '可与 --wmren_enc r50 叠加（R50 占编码器、WRMM 占解码器，'
                          '这就是「ResNet + U-Net 解码器 + 解码器小波」那台宿主）')
-parser.add_argument('--ddbe_hf_op', type=str, default='haar', choices=['haar', 'lap', 'pyr', 'none', 'plain'],
+parser.add_argument('--ddbe_hf_op', type=str, default='haar', choices=['haar', 'lap', 'none', 'plain', 'lapf'],
                     help='DDBE 高频支算子：haar（默认）/ lap（§1.12 拉普拉斯替换）/ '
-                         'pyr（拉普拉斯金字塔，3 个真实尺度、保留符号）/ '
                          'none（HF 支置零，作为「频域支整体值多少」对照）/ '
                          'plain（ddbectl 去分解对照臂 2026-11-09：三支全吃同一普通特征，'
-                         '参数量与 haar/lap 逐位一致，归因「拼接改写 vs 频率内容」）')
+                         '参数量与 haar/lap 逐位一致，归因「拼接改写 vs 频率内容」）/ '
+                         'lapf（2026-11-24：全分辨率拉普拉斯卷积，不分解、不转置卷积上采样；必须配 --ddbe_nolf 1）')
 parser.add_argument('--r50_fdf', type=str, default='none', choices=['none', 'drdac', 'drdac_mfdf', 'full'],
                     help='FDFUNet 模块渐进上 R50（2026-11-09 规划，验证 A.7 减法消融'
                          '排除不掉的组合协同）：drdac = 编码器四级 + DRDAC（恒等起步）；'
@@ -334,12 +428,47 @@ parser.add_argument('--fgr_pos', choices=['dec', 'enc', 'skip'], default='dec',
                          '四级输出（历史位置）；enc = 编码器主干四级输出（改写后继续'
                          '下采样并作 skip）；skip = 只改写送进解码器的 skip 副本。'
                          'enc/skip 目前只接 --arch unet')
+parser.add_argument('--fgr_cross', type=int, default=0,
+                    help='1 = FGR-Cross（2026-11-28）：把 hf 支换成本级 skip 的高频细节、'
+                         'lf 支换成上采样（解码）支的低频语义，其余照旧（DCT 谱门 + 零初始化 fuse）；'
+                         '只接 --fgr 1 --fgr_pos dec，改写仍落在主链上')
+parser.add_argument('--fgr_cross_diff', type=int, default=0,
+                    help='1 = FGR-Cross 的差分档：只搬运两路独有的成分'
+                         '（hf = ReLU(hf_skip − hf_x)、lf = lf_up − lf_skip），避开共线重复计权')
+parser.add_argument('--fgr_band', choices=['split', 'lapf'], default='split',
+                    help='频带支算子（2026-12-01）：split = 旧口径（lap 拆分三槽位 + 池化回填 + Haar LL）；'
+                         'lapf = 全分辨率 Laplacian 直通，不拆子带、不留低频（DDBE 同款算子）')
+parser.add_argument('--fgr_v3', type=int, default=0,
+                    help='1 = FGR-Cross v3（2026-11-30）：替代式三源门控融合'
+                         '（w 通道门 × m 对齐空间门，[x, hf_skip, lf_ctx] 动态加权后 concat + 1×1；'
+                         '默认直接替代、正常初始化；--fgr_residual 1 回退残差零核对照档）。'
+                         '只接 --arch unet --fgr 1 --fgr_pos dec，与 --fgr_cross 互斥')
+parser.add_argument('--fgr_ctx', choices=['single', 'agg'], default='single',
+                    help='--fgr_v3 1 时 ctx 来源：single = 只用更深一级编码特征；'
+                         'agg = 自顶向下级联聚合全部更深层（每级多一枚 C/2→C 横向 1×1）')
+parser.add_argument('--fgr_gate_m', type=int, default=1,
+                    help='--fgr_v3 1 时的对齐空间门 m：1 = 开（W_s/W_x 投影后逐位置点积）；'
+                         '0 = 关（只剩通道谱门 w，消融臂）')
+parser.add_argument('--fgr_residual', type=int, default=0,
+                    help='--fgr_v3 1 时：0 = 直接替代（默认）；1 = 残差零核版（恒等起步对照臂）')
 parser.add_argument('--fgr_ddbe_couple', type=int, default=0,
                     help='1 = 编码器 FGR 与解码器 DDBE 跨位置耦合：把编码器四级 FGR 的'
                          '逐通道谱门按分辨率投递到解码器同级 DDBE 的 HF/LF 两支'
                          '（零参数接口，参数量与「编码器 FGR + 解码器 DDBE 各挂其位」'
                          '的组合臂逐位一致）。需要 --arch unet + --ddbe 4 + '
                          '--fgr 1 --fgr_pos enc 同时给')
+parser.add_argument('--freeze', type=str, default='none',
+                    choices=['none', 'fgr', 'fgr_head', 'fgr_dec', 'fgr_enc', 'dec'],
+                    help='冻结档（2026-11-29，训练阶段协议）：决定哪些参数承担梯度。'
+                         'fgr = 只训改写器；fgr_head = 改写器 + 分割头；'
+                         'fgr_dec = 改写器 + 整个解码器 + 头（含 FGR 所在主链）；'
+                         'fgr_enc = 改写器 + 编码器；dec = 只调解码器 + 头（省掉改写的对照）。'
+                         '冻结的子模块同时切 eval，BN running stats 不再更新')
+parser.add_argument('--freeze_lr', type=float, default=1e-3,
+                    help='冻结档下可训练参数的学习率（默认 1e-3；只训小模块时才用得上）')
+parser.add_argument('--init_ckpt', type=str, default='',
+                    help='阶段一权重路径（.pth）：在 load_from 之后载入，只允许改写器'
+                         '那几层是 missing（其余必须完全对上），用于 ROST 两阶段训练')
 parser.add_argument('--eff', type=int, default=0,
                     help='1 = 编码器跨尺度频率融合 EFF（自顶向下级联：hf(x_i) + '
                          'lf(深层上下文)，通道轴频率门控改写，fuse 零初始化恒等起步；'
@@ -393,6 +522,21 @@ parser.add_argument('--edge_mode', type=str, default='morph224',
                          'roberts / lap4 = 224 上 2×2 Roberts、4 邻域 Laplacian（比 k=3 窄）；'
                          'canny = 224 上 Canny（σ=1，NMS + 双阈值滞后，约 1 px 细线）；'
                          'pc = 224 上多尺度 log-Gabor 方向能量（相位一致性近似）')
+parser.add_argument('--edge_dist_mode', type=str, default='none',
+                    choices=['none', 'dtw', 'dtpen'],
+                    help='边缘头的距离项（须配合 --edge_branch 1）：'
+                         'dtw = 距离加权 CE（w=exp(−d²/2σ²)，CE 项按到 GT 曲线的距离加权，硬标签不变）；'
+                         'dtpen = 保留 CE+Dice，另加"预测边缘质量离 GT 曲线多远"的距离惩罚项；'
+                         'none = 现状（0.5CE+0.5Dice）')
+parser.add_argument('--edge_dist_w', type=float, default=0.3,
+                    help='dtpen 的距离惩罚权重（dtsoft 不读这个值）；按初始量级标定，建议 0.2~0.5')
+parser.add_argument('--edge_dist_sigma', type=float, default=2.0,
+                    help='距离项的容忍尺度（像素）：σ 内的偏移几乎不罚。k=3 边缘带本身已含 ±1 px，'
+                         'σ 建议 1.0~3.0，过大等于取消约束')
+parser.add_argument('--main_bl_w', type=float, default=0.0,
+                    help='主分割头额外加 Kervadec 边界损失（距离图加权）的权重，0 = 关闭。'
+                         '与 --edge_dist_* 同时给即为"主分割与边缘分割同时施加距离损失"的臂；'
+                         '按初始量级标定，建议 1.0~5.0')
 parser.add_argument('--edge_fuse', type=str, default='none', choices=['none', 'add'],
                     help='边缘→主路注入：add = 把边缘概率按零初始化标量 γ 残差加到主解码器最浅层特征'
                          '（γ=0 起步，与不注入逐位一致）；须配合 --edge_branch 1。'
@@ -408,12 +552,17 @@ parser.add_argument('--dec_wrmm', type=int, default=0, choices=[0, 1, 2, 3],
                          'DecoderCup：28²/256→224²/16）。0 = 不挂；1 = 四级全挂；'
                          '2 = 只挂浅两级（112²、224²）；3 = 只挂 224²。'
                          '支持 --arch unet 与 --arch baseline（vitL0 = R50+DecoderCup）。')
-parser.add_argument('--dec_wrmm_op', type=str, default='haar', choices=['haar', 'lap'],
-                    help='解码器 WRDM 的高频分解算子（haar 默认 / lap = 拉普拉斯），'
+parser.add_argument('--dec_wrmm_op', type=str, default='haar', choices=['haar', 'lap', 'lapf'],
+                    help='解码器 WRDM 的频带算子：haar 默认 / lap = 拉普拉斯分解（半分辨率 3 细节）/ '
+                         'lapf = 全分辨率拉普拉斯幅值（不分解、不降采样、不插值回填，2026-11-24 新增）；'
                          '只在 --dec_wrmm 打开时生效')
 parser.add_argument('--dec_wrmm_mlkm', type=int, default=0,
                     help='1 = 解码器挂完整 WRMM（WRDM → MLKM），0 = 只挂 WRDM（2026-11-20 起的历史口径）。'
                          '算子沿用 --dec_wrmm_op，档位沿用 --dec_wrmm')
+parser.add_argument('--dec_wrmm_nolf', type=int, default=0,
+                    help='1 = 解码器 WRDM 丢掉低频 LL，只喂三个高频细节槽（3C）进 1×1，'
+                         '即「高频细节支 + 残差卷积支」两分支臂（2026-11-21 新增，单变量）。'
+                         '必须与 --dec_wrmm 同开；可与 --dec_wrmm_mlkm 叠加成「高频 + MLKM」')
 parser.add_argument('--sdf', type=str, default='none', choices=['none', 'aux', 'out'],
                     help='连续界面表示（距离场）：out = 分割输出改成带符号距离场，掩膜由零水平集'
                          '给出（无 argmax 整像素量化）；aux = 保留分类头作输出，距离场只作窄带'
@@ -538,6 +687,22 @@ if args.fgr_pos != 'dec':
         parser.error('--fgr_pos 只在 --fgr 1 时有效（没有 FGR 就没有位置）')
     if args.arch == 'baseline' and args.fgr_pos == 'skip':
         parser.error('--fgr_pos skip 只接了 unet（baseline 的 skip 在编码器内，用 enc）')
+if args.fgr_cross or args.fgr_cross_diff:
+    if not args.fgr:
+        parser.error('--fgr_cross 需要 --fgr 1')
+    if args.fgr_pos != 'dec':
+        parser.error('--fgr_cross 只接 --fgr_pos dec（改写必须落在主链上，skip 副本位置已判负）')
+    if args.fgr_ddbe_couple:
+        parser.error('--fgr_cross 与 --fgr_ddbe_couple 互斥（后者要求编码器位置）')
+if args.fgr_v3:
+    if not args.fgr:
+        parser.error('--fgr_v3 需要 --fgr 1')
+    if args.fgr_pos != 'dec':
+        parser.error('--fgr_v3 只接 --fgr_pos dec（替代必须落在主链上）')
+    if args.fgr_cross or args.fgr_cross_diff:
+        parser.error('--fgr_v3 与 --fgr_cross/--fgr_cross_diff 互斥（v1/v3 不混挂）')
+    if args.arch not in ('unet', 'baseline'):
+        parser.error('--fgr_v3 只接 --arch unet / baseline（R50+DecoderCup）')
 if args.fgr_ddbe_couple:
     # 跨位置耦合只有一个合法组合：编码器 FGR 供门、解码器 DDBE 四级吃门
     if args.arch != 'unet':
@@ -546,6 +711,16 @@ if args.fgr_ddbe_couple:
         parser.error('--fgr_ddbe_couple 需要 --fgr 1 --fgr_pos enc（门来自编码器 FGR）')
     if args.ddbe != 4:
         parser.error('--fgr_ddbe_couple 需要 --ddbe 4（解码器四级 DDBE 全挂）')
+if args.freeze != 'none':
+    # 冻结档只对「主链上的解码器改写」有定义：enc/skip 位置的改写没有独立的
+    # 解码器分组，档位名会指错东西，直接拒绝
+    if not (args.fgr and args.fgr_pos == 'dec'):
+        parser.error('--freeze 需要 --fgr 1 --fgr_pos dec（先有主链改写器才谈得上冻结档）')
+    if args.arch not in ('unet', 'baseline'):
+        parser.error('--freeze 只接了 unet / baseline 两个宿主（前缀表只登记了这两个）')
+    if not args.init_ckpt:
+        # 不载阶段一权重就等于「冻结的编码器/解码器全是随机初始化」，跑出来没有意义
+        parser.error('--freeze 必须给 --init_ckpt（阶段一权重），否则冻的是随机初始化')
 if args.eff:
     if args.arch != 'unet':
         parser.error('--eff 只接了 unet（编码器跨尺度融合）')
@@ -620,6 +795,14 @@ if args.edge_gate != 'none' and args.arch != 'unet':
     parser.error('--edge_gate 目前只接了 unet 解码器')
 if args.edge_gate != 'none' and args.edge_fuse != 'none':
     parser.error('--edge_gate 与 --edge_fuse 不能同开（两条前向注入路径必须分开对照）')
+if args.edge_dist_mode != 'none' and not args.edge_branch:
+    parser.error('--edge_dist_mode 需要 --edge_branch 1（距离项挂在边缘解码器上）')
+if args.edge_dist_mode == 'dtpen' and args.edge_dist_w <= 0:
+    parser.error('--edge_dist_mode dtpen 需要 --edge_dist_w > 0')
+if args.edge_dist_sigma <= 0:
+    parser.error('--edge_dist_sigma 必须 > 0')
+if args.main_bl_w < 0:
+    parser.error('--main_bl_w 不能为负')
 if args.dec_wrmm:
     if args.arch not in ('unet', 'baseline'):
         parser.error('--dec_wrmm 只接了 unet 与 baseline（R50+DecoderCup）的解码器')
@@ -631,6 +814,11 @@ if args.dec_wrmm:
         parser.error('--dec_wrmm 与 --edge_gate 都改解码器四级，不能同开')
 elif args.dec_wrmm_op != 'haar':
     parser.error('--dec_wrmm_op 只在 --dec_wrmm 打开时生效')
+if args.dec_wrmm_nolf and not args.dec_wrmm:
+    parser.error('--dec_wrmm_nolf 只在 --dec_wrmm 打开时生效')
+if args.dec_wrmm_nolf and args.dec_wrmm_op == 'lapf':
+    parser.error('--dec_wrmm_op lapf 本身就没有低频（全分辨率拉普拉斯幅值），'
+                 '不要再加 --dec_wrmm_nolf（重复开关会让快照名虚标）')
 if args.sdf != 'none' and args.arch not in ('baseline', 'unet'):
     parser.error('--sdf 只接了 baseline（TransUNet）与 unet 两种解码器')
 if args.ds and args.arch not in ('baseline', 'unet'):
@@ -641,8 +829,26 @@ if args.ds and args.fds:
     parser.error('--ds 与 --fds 都是深监督、只是级数与权重不同，不能同开')
 if args.cons_w < 0:
     parser.error('--cons_w 必须 >= 0')
+if getattr(args, 'bl_base', 'ce_dice') != 'ce_dice' and args.loss != 'boundary':
+    parser.error('--bl_base 只在 --loss boundary 时有效（默认 ce_dice 保持历史口径）')
+if getattr(args, 'bl_sched', 'const') != 'const':
+    if args.loss != 'boundary':
+        parser.error('--bl_sched 只在 --loss boundary 时有效')
+    if not (0.0 <= args.bl_ramp_start <= 1.0):
+        parser.error('--bl_ramp_start 必须落在 [0,1]')
+    if not (0.0 < args.bl_ramp_frac <= 1.0):
+        parser.error('--bl_ramp_frac 必须落在 (0,1]')
+    if args.bl_w1 < 0 or args.bl_w0 < 0:
+        parser.error('--bl_w0/--bl_w1 必须 >= 0')
 if args.bdfr_wave_op != 'haar' and not args.bdfr_v2:
     parser.error('--bdfr_wave_op 只作用于 --bdfr_v2 1 的 DDBEv2（v1 请用 --ddbe_hf_op）')
+if args.bdfr_nolf and not args.bdfr_v2:
+    parser.error('--bdfr_nolf 只作用于 --bdfr_v2 1 的 DDBEv2')
+if args.bdfr_wave_op == 'lapf' and not args.bdfr_nolf:
+    parser.error('--bdfr_wave_op lapf 是全分辨率拉普拉斯，必须同时给 --bdfr_nolf 1'
+                 '（Eq.4 的 LF 支依赖半分辨率 LL，留不下来）')
+if args.ddbe_nolf and not args.ddbe:
+    parser.error('--ddbe_nolf 只在 --ddbe N（DDBE v1）打开时生效')
 if args.ffusion and args.arch != 'baseline':
     parser.error('--ffusion 只接了 TransUNet 解码器（--arch baseline）')
 if args.ffusion and args.bdfr_v2:
@@ -654,7 +860,7 @@ if args.arch == 'unet' and args.edge_fusion not in ('none', 'abf', 'abftied'):
 if args.edge_fusion != 'none' and (args.bdfr_v2 or args.ffusion):
     parser.error('--edge_fusion 与 --bdfr_v2/--ffusion 都改解码器融合点，不能同开')
 if args.asr and args.arch != 'unet':
-    parser.error('--asr 只接了 unet 解码器（替换 up_conv，baseline/dual/split/xnet/gobletnet 未接）')
+    parser.error('--asr 只接了 unet 解码器（替换 up_conv，baseline/dual/split/gobletnet 未接）')
 if args.hf_branch and args.arch != 'baseline':
     parser.error('--hf_branch 只接了 baseline 解码器（FAM 挂在 skip 上，dual 未接）')
 if not 0 <= args.hf_lambda <= 1:
@@ -669,26 +875,76 @@ if args.no_pretrain and not (args.arch == 'baseline'
                  'dual/split 另有 --side_pretrained 控制侧路')
 if args.edge_op != 'wavelet' and not (args.arch in ('unet', 'baseline') and args.edge_in):
     parser.error('--edge_op 只在 --arch unet/baseline --edge_in 1 时生效')
-if args.wavelet_basis != 'haar':
-    if args.edge_op not in ('wavelet', 'wavelet_lam'):
-        parser.error('--wavelet_basis 只作用于 --edge_op wavelet / wavelet_lam')
-    if not (args.arch in ('unet', 'baseline') and args.edge_in):
-        parser.error('--wavelet_basis 只在 --arch unet/baseline --edge_in 1 时生效')
 if args.fds and args.arch not in ('dual', 'split'):
     parser.error('--fds 只接了 dual/split 的解码器（baseline/unet 的解码器未挂三级辅助头）')
 if args.loss == 'bce_wiou' and args.arch not in ('baseline', 'dual', 'split'):
     parser.error('--loss bce_wiou 只接了 baseline/dual/split（unet 等复现网络未接）')
-if args.loss in ('farfp', 'bndsoft', 'cvartail', 'rhd') and args.domain_loss:
+if args.loss in ('farfp', 'bndsoft', 'cvartail', 'rhd', 'mom', 'bdice') and args.domain_loss:
     parser.error('--loss farfp/bndsoft/cvartail/rhd 与 --domain_loss 互斥（否则 domain 分支会静默覆盖）')
 if args.loss == 'rhd' and args.rhd_iters < 1:
     parser.error('--rhd_iters 必须 >= 1（0 会让距离项恒为 0）')
+if getattr(args, 'rhd_p', 4.0) < 1.0:
+    parser.error('--rhd_p 必须 >= 1（1 等价于算术均值，<1 会让最远点的梯度反常放大）')
+if getattr(args, 'rhd_profile', 'mean') != 'mean':
+    if args.loss != 'rhd':
+        parser.error('--rhd_profile 只在 --loss rhd 下生效')
+    if getattr(args, 'rhd_term', 'sym') == 'h':
+        parser.error('--rhd_profile tail/topk 与 --rhd_term h 互斥（两者都是尾部聚合，叠用会重复计权）')
+if getattr(args, 'rhd_profile', 'mean') == 'topk':
+    if args.rhd_topk < 1:
+        parser.error('--rhd_topk 必须 >= 1')
+    if not (0.0 < args.rhd_topk_tau < 1.0):
+        parser.error('--rhd_topk_tau 必须在 (0,1) 内')
+    if args.rhd_topk_scale <= 0:
+        parser.error('--rhd_topk_scale 必须 > 0')
+    if getattr(args, 'rhd_gate', 0):
+        parser.error('--rhd_profile topk 与 --rhd_gate 互斥（topk 是硬选择，再乘门控会重复计权）')
+    if args.rhd_topk_cap <= 0:
+        parser.error('--rhd_topk_cap 必须 > 0')
+if getattr(args, 'rhd_sched', 'const') != 'const':
+    if args.loss != 'rhd':
+        parser.error('--rhd_sched 只在 --loss rhd 下生效')
+    if not (0.0 <= args.rhd_ramp_start <= 1.0):
+        parser.error('--rhd_ramp_start 必须落在 [0,1]')
+    if not (0.0 < args.rhd_ramp_frac <= 1.0):
+        parser.error('--rhd_ramp_frac 必须落在 (0,1]')
+    if args.rhd_w0 < 0:
+        parser.error('--rhd_w0 不能为负')
+if (getattr(args, 'rhd_topk_shape', 'linear') != 'linear'
+        and getattr(args, 'rhd_profile', 'mean') != 'topk'):
+    parser.error('--rhd_topk_shape 只在 --loss rhd --rhd_profile topk 下生效')
 if args.loss != 'rhd' and args.rhd_base != 'ce_dice':
     parser.error('--rhd_base 只在 --loss rhd 下生效，请同时给 --loss rhd')
+if args.loss != 'cvartail' and getattr(args, 'tl_base', 'ce_dice') != 'ce_dice':
+    parser.error('--tl_base 只在 --loss cvartail 下生效，请同时给 --loss cvartail')
+if args.loss != 'rhdcvar' and (args.hyb_w_in != 0.65 or args.hyb_w_far != 0.07
+                               or args.hyb_iters != 16 or args.hyb_p != 1.0
+                               or args.hyb_q != 0.02):
+    parser.error('--hyb_* 只在 --loss rhdcvar 下生效，请同时给 --loss rhdcvar')
+if args.loss == 'rhdcvar' and not (0.0 < args.hyb_q <= 1.0):
+    parser.error('--hyb_q 必须在 (0, 1] 内')
+if args.loss == 'rhdcvar' and args.hyb_p < 1.0:
+    parser.error('--hyb_p 必须 >= 1（Lp 聚合的阶数）')
+if getattr(args, 'rhd_gate', 0):
+    if args.loss != 'rhd':
+        parser.error('--rhd_gate 只在 --loss rhd 下生效（它改写的是区域 HD 项的权重图）')
+    if not args.fgr:
+        parser.error('--rhd_gate 需要 --fgr 1（掩码取自 FGR 的门控高频响应）')
+    if args.rhd_gate_gamma < 0:
+        parser.error('--rhd_gate_gamma 必须 >= 0（0 等价于关掉门控）')
+    if getattr(args, 'cons_w', 0.0) > 0:
+        parser.error('--rhd_gate 与 --cons_w 互斥：第二视角前向会覆盖门控掩码')
 if args.loss == 'bndsoft':
     if not 0.0 <= args.bnd_eps <= 0.5:
         parser.error('--bnd_eps 必须在 [0, 0.5]（eps>0.5 会把前景软化成背景）')
     if args.bnd_radius < 1:
         parser.error('--bnd_radius 必须 >= 1')
+if args.mom_w < 0:
+    parser.error('--mom_w 必须 >= 0')
+if args.bdice_w < 0:
+    parser.error('--bdice_w 必须 >= 0')
+if args.bdice_tau < 1:
+    parser.error('--bdice_tau 必须 >= 1（0 会让计分带为空）')
 if args.loss == 'sw':
     if not args.sw_mode:
         parser.error('--loss sw 需要 --sw_mode echo/cnr/both')
@@ -741,24 +997,25 @@ if args.ddbe_hf_op != 'haar':
         parser.error('--ddbe_hf_op 需要同时给 --ddbe 1~4')
     if args.arch not in ('baseline', 'unet'):
         parser.error('--ddbe_hf_op 只接了 baseline/unet 的 DDBE 挂载面')
+if args.ddbe_hf_op == 'lapf' and not args.ddbe_nolf:
+    parser.error('--ddbe_hf_op lapf 是全分辨率拉普拉斯（无子带、无上采样），'
+                 '必须同时给 --ddbe_nolf 1，否则 LF 支的半分辨率 LL 无处融回')
 if args.fdfunet_ablate and args.arch != 'fdfunet':
     parser.error('--fdfunet_ablate 只接了 --arch fdfunet')
 if args.fdfunet_ablate and args.fdfunet_variant != 'full':
     parser.error('--fdfunet_ablate 只能叠在完整版上（--fdfunet_variant full）')
-if args.arch in ('unet', 'xnet', 'gobletnet', 'wmren', 'fdfunet'):
+if args.arch in ('unet', 'gobletnet', 'wmren', 'fdfunet'):
     # 独立复现网络在 forward 内自算小波输入，数据集必须给 1 通道原图
-    args.use_wavelet = 0
     if args.hf_branch:
-        parser.error('--hf_branch 只接了 baseline 解码器（FAM 挂在 skip 上，unet/xnet/gobletnet/fdfunet 未接）')
+        parser.error('--hf_branch 只接了 baseline 解码器（FAM 挂在 skip 上，unet/gobletnet/fdfunet 未接）')
     if args.edge_in and args.arch != 'unet':
-        parser.error('--edge_in 只在 unet 上接了（xnet/gobletnet/fdfunet 自带频率支）')
+        parser.error('--edge_in 只在 unet 上接了（gobletnet/fdfunet 自带频率支）')
     if args.fusion != 'none':
-        parser.error('--fusion 只接了 baseline，unet/xnet/gobletnet 是独立复现网络')
+        parser.error('--fusion 只接了 baseline，unet/gobletnet 是独立复现网络')
     if args.main_input != 'raw':
         parser.error('--main_input 只接了 dual')
 if args.arch == 'split':
     # split 自带完整两路编码器，输入只给 1 通道原图
-    args.use_wavelet = 0
     if args.edge_in or args.fusion != 'none' or args.ddbe or args.hf_branch:
         parser.error('split 未接 --edge_in/--fusion/--ddbe/--hf_branch')
     if args.main_input != 'raw':
@@ -769,7 +1026,6 @@ if args.arch == 'split':
 
 if args.arch == 'ccfr':
     # CCFR 从零训练、只用 1 通道原图，其余融合/损失开关一律不接
-    args.use_wavelet = 0
     if args.edge_in or args.fusion != 'none' or args.ddbe or args.asr \
             or args.hf_branch or args.fds or args.domain_loss:
         parser.error('ccfr 是独立复现网络，不接受 --edge_in/--fusion/--ddbe/--asr/'
@@ -828,16 +1084,11 @@ if __name__ == "__main__":
     snapshot_path = snapshot_path + '_s' + str(args.seed) if args.seed != 1234 else snapshot_path
     if dataset_name == 'Carotid':
         snapshot_path = snapshot_path + '_' + args.subset
-        if args.use_wavelet:
-            snapshot_path += '_w3'
         if args.edge_in:
             snapshot_path += '_edge'
             if args.edge_op != 'wavelet':
                 # 算子非默认（wavelet λ=0）时进目录名，同一 arch 多算子对照不互相覆盖
                 snapshot_path += '_eo' + args.edge_op
-            if args.wavelet_basis != 'haar':
-                # 小波基非默认时进目录名（_wbdb2 / _wbsym4 ...），基横扫不互相覆盖
-                snapshot_path += '_wb' + args.wavelet_basis
         if args.fusion != 'none':
             snapshot_path += '_' + args.fusion
         if args.ddbe:
@@ -845,6 +1096,8 @@ if __name__ == "__main__":
             snapshot_path += '_ddbe' + str(args.ddbe)
             if args.ddbe_hf_op != 'haar':
                 snapshot_path += '_ddhf' + args.ddbe_hf_op
+            if args.ddbe_nolf:
+                snapshot_path += '_nolf'
         if args.bdfr_v2:
             # BDFR-Net 忠实版：ACAM 已于 2026-11-20 移除。_na 作为固定后缀保留，
             # 与 2026-11-07 以来的 no-ACAM 快照名（_bdfr2_na_bwlap 等）保持一致。
@@ -853,6 +1106,8 @@ if __name__ == "__main__":
                 snapshot_path += '_nod'
             if args.bdfr_wave_op != 'haar':
                 snapshot_path += '_bw' + args.bdfr_wave_op
+            if args.bdfr_nolf:
+                snapshot_path += '_bwnolf'
         if args.ffusion:
             snapshot_path += '_ff'
         if args.edge_fusion != 'none':
@@ -872,7 +1127,20 @@ if __name__ == "__main__":
             snapshot_path += '_r50fdf_' + {'drdac': 'dr', 'drdac_mfdf': 'mf', 'full': 'full'}[args.r50_fdf]
         if args.fgr:
             # whole 沿用历史段名 _fgr；band 是新算子档（FBGR），必须分目录
-            if args.fgr_mode == 'band':
+            if getattr(args, 'fgr_v3', 0):
+                # v3 替代式三源融合与 v1/自娱档分目录；agg/无m/残差各加后缀
+                snapshot_path += ('_fgrv3' + ('a' if args.fgr_ctx == 'agg' else '')
+                                  + ('' if args.fgr_gate_m else 'nm')
+                                  + ('r' if args.fgr_residual else ''))
+            elif getattr(args, 'fgr_cross', 0) or getattr(args, 'fgr_cross_diff', 0):
+                # FGR-Cross（跨路频带分工）与自娱式 FGR 不能混目录
+                snapshot_path += ('_fgrx' if args.fgr_cross_diff
+                                  else '_fgrc') + ('' if args.fgr_mode == 'whole' else 'b') \
+                                 + ('_lf' if args.fgr_band == 'lapf' else '')
+            elif args.fgr_band == 'lapf':
+                # lapf 直通档与 split 档必须分目录（同 _fgr 前缀会把两档混成一类）
+                snapshot_path += '_fgrlf'
+            elif args.fgr_mode == 'band':
                 snapshot_path += '_fgrb'
             elif args.fgr_pos == 'enc':
                 snapshot_path += '_fgre'
@@ -883,6 +1151,11 @@ if __name__ == "__main__":
         if args.fgr_ddbe_couple:
             # 耦合臂与「各挂其位」组合臂参数量相同但接口不同，必须分目录
             snapshot_path += '_cpl'
+        if getattr(args, 'freeze', 'none') != 'none':
+            # 冻结档是训练协议差异，读数与联合训练不能混目录（同参数量、不同梯度）
+            snapshot_path += '_fz' + args.freeze.replace('_', '')
+            if abs(float(args.freeze_lr) - 1e-3) > 1e-12:
+                snapshot_path += '_lrfz%g' % args.freeze_lr
         if args.brp:
             # 编码器分带重投影：级号必须进目录（浅 12 / 深 34 / 四级 1234），
             # 跨级门与随机频带对照各占一位后缀，否则同参数量的臂会互相覆盖
@@ -920,16 +1193,60 @@ if __name__ == "__main__":
                 snapshot_path += '_E%sR%d' % (args.bnd_eps, args.bnd_radius)
             if args.loss == 'cvartail':
                 snapshot_path += '_W%sQ%sA%s' % (args.tl_w, args.tl_q, args.tl_area_w)
+                if getattr(args, 'tl_base', 'ce_dice') != 'ce_dice':
+                    # A0 基础项之上的 cvartail 与历史 0.5CE+0.5Dice 版本绝不能混目录
+                    snapshot_path += '_' + args.tl_base.replace('_', '')
             if args.loss == 'rhd':
-                snapshot_path += '_T%sW%sI%d' % (args.rhd_term, args.rhd_w, args.rhd_iters)
+                # topk 剖面走精确 EDT，不用软腐蚀，iters 不参与计算 → 不写进目录名，
+                # 否则 I2/I6 会让人误以为两臂窗口不同（实际逐位相同）
+                if getattr(args, 'rhd_profile', 'mean') == 'topk':
+                    snapshot_path += '_T%sW%s' % (args.rhd_term, args.rhd_w)
+                else:
+                    snapshot_path += '_T%sW%sI%d' % (args.rhd_term, args.rhd_w, args.rhd_iters)
                 if args.rhd_base != 'ce_dice':
                     # A0 基础项之上的 RHD 与历史 0.5CE+0.5Dice 版本绝不能混目录
                     snapshot_path += '_' + args.rhd_base.replace('_', '')
+                if getattr(args, 'rhd_gate', 0):
+                    # 门控加权版必须与无门版分目录（同一格成对对照）
+                    snapshot_path += '_gG%s' % args.rhd_gate_gamma
+                if getattr(args, 'rhd_sched', 'const') != 'const':
+                    _w1 = args.rhd_w if args.rhd_w1 < 0 else args.rhd_w1
+                    snapshot_path += '_rsch%s_W%s-%s_s%s_f%s' % (
+                        args.rhd_sched, args.rhd_w0, _w1,
+                        str(args.rhd_ramp_start).replace('.', 'p'),
+                        str(args.rhd_ramp_frac).replace('.', 'p'))
+                if getattr(args, 'rhd_profile', 'mean') != 'mean':
+                    # tail / topk 剖面与论文均值口径分目录（同一格成对对照）
+                    if args.rhd_profile == 'topk':
+                        snapshot_path += '_PtopkK%dT%sS%s' % (
+                            args.rhd_topk, str(args.rhd_topk_tau).replace('.', 'p'),
+                            str(args.rhd_topk_scale).replace('.', 'p'))
+                        if getattr(args, 'rhd_topk_shape', 'linear') != 'linear':
+                            snapshot_path += '_Sh%s' % args.rhd_topk_shape
+                            if args.rhd_topk_shape == 'cap':
+                                snapshot_path += '%s' % str(args.rhd_topk_cap).replace('.', 'p')
+                    else:
+                        snapshot_path += '_P%s%s' % (args.rhd_profile,
+                                                     str(args.rhd_p).replace('.', 'p'))
+            if args.loss == 'rhdcvar':
+                snapshot_path += '_hybI%dP%sQ%sWin%sWfar%s' % (
+                    args.hyb_iters, str(args.hyb_p).replace('.', 'p'),
+                    args.hyb_q, args.hyb_w_in, args.hyb_w_far)
             if args.loss == 'boundary' and args.bl_w != 5.0:
                 snapshot_path += '_B%s' % args.bl_w
+            if args.loss == 'boundary' and getattr(args, 'bl_base', 'ce_dice') != 'ce_dice':
+                # A0 基础项之上的 Boundary 必须与历史 0.5CE+0.5Dice 版分目录
+                snapshot_path += '_' + args.bl_base.replace('_', '')
+            if args.loss == 'boundary' and getattr(args, 'bl_sched', 'const') != 'const':
+                # 动态权重臂与固定权重臂必须分目录（同格成对对照）
+                snapshot_path += '_blsch%s_W%s-%s' % (args.bl_sched, args.bl_w0, args.bl_w1)
+            if args.loss == 'mom' and args.mom_w != 1.0:
+                snapshot_path += '_W%s' % args.mom_w
+            if args.loss == 'bdice':
+                snapshot_path += '_T%dW%s' % (args.bdice_tau, args.bdice_w)
             if args.loss == 'sw':
                 snapshot_path += '_sw' + args.sw_mode
-        if args.arch in ('unet', 'xnet', 'gobletnet', 'wmren', 'fdfunet'):
+        if args.arch in ('unet', 'gobletnet', 'wmren', 'fdfunet'):
             if args.arch == 'unet' and args.unet_style == 'plain':
                 # 标准 U-Net 宿主单独分目录（残差版快照一律归 _unet，不互相覆盖）
                 snapshot_path += '_punet'
@@ -983,7 +1300,6 @@ if __name__ == "__main__":
             snapshot_path += '_' + args.tag
         if args.arch == 'dual':
             # 双骨干自己从原图算子带，数据集只给 1 通道
-            args.use_wavelet = 0
             snapshot_path += '_dual_L' + args.levels.replace(',', '') + '_' + args.fuse_op
             if args.cross_scale:
                 snapshot_path += '_cs'
@@ -1062,6 +1378,14 @@ if __name__ == "__main__":
             if args.edge_gate != 'none':
                 # 双向门控交互臂单独分目录
                 snapshot_path += '_g' + args.edge_gate
+            if args.edge_dist_mode != 'none':
+                # 距离项臂单独分目录（dtsoft 不读 w，但 σ 都必须区分）
+                snapshot_path += '_ed%s_s%s' % (args.edge_dist_mode, args.edge_dist_sigma)
+                if args.edge_dist_mode == 'dtpen':
+                    snapshot_path += '_w%s' % args.edge_dist_w
+            if args.main_bl_w > 0:
+                # 主头也加边界损失的臂单独分目录
+                snapshot_path += '_mbw%s' % args.main_bl_w
         if args.sdf != 'none':
             # 连续界面表示（距离场）单独分目录；aux/out 两种接法不能互相覆盖
             snapshot_path += '_sdf' + args.sdf
@@ -1078,6 +1402,9 @@ if __name__ == "__main__":
             if args.dec_wrmm_mlkm:
                 # 完整 WRMM（WRDM → MLKM）vs 只有 WRDM：必须分目录
                 snapshot_path += '_mlkm'
+            if args.dec_wrmm_nolf:
+                # 丢掉低频 LL 的两分支臂单独分目录（可与 mlkm 叠加）
+                snapshot_path += '_nolf'
         if args.cons_w > 0:
             # 斑点扰动一致性单独分目录；控制臂（不扰动）也必须与扰动臂分开
             snapshot_path += '_cons_w%g_s%g' % (args.cons_w, args.cons_sigma)
@@ -1095,8 +1422,14 @@ if __name__ == "__main__":
         if args.clip_grad > 0:
             snapshot_path += '_clip%g' % args.clip_grad
 
-    if not os.path.exists(snapshot_path):
-        os.makedirs(snapshot_path)
+    # 2026-11-30：路径长度护栏。此前只做了 abspath（折掉 '..'），但目录全路径仍可到 219+
+    # 字符，再拼上子项 "/log/events.out.tfevents.<时间戳>.<主机名>"（约 45 字符）就越过
+    # MAX_PATH 260，tensorboardX 建得出目录却开不了 events 文件，整条臂启动即崩（sched 两臂）。
+    # 现在统一由 shorten_dir_path 把目录压进预算（超长才截断，中间换 8 位哈希保唯一），
+    # 建目录走 makedirs_long（失败再用 '\\?\' 扩展前缀重试），张量板写入另有降级兜底。
+    snapshot_path = os.path.abspath(snapshot_path)
+    snapshot_path = shorten_dir_path(snapshot_path)
+    makedirs_long(snapshot_path)
     config_vit = CONFIGS_ViT_seg[args.vit_name]
     config_vit.n_classes = args.num_classes
     config_vit.n_skip = args.n_skip
@@ -1135,11 +1468,15 @@ if __name__ == "__main__":
             _extra = {}
         net = _UNetCls(in_channels=1, num_classes=args.num_classes, **_extra,
                    edge_in=bool(args.edge_in), edge_op=args.edge_op,
-                   wavelet_basis=args.wavelet_basis,
                    ddbe_level=args.ddbe,
                    asr=bool(args.asr), ddbe_hf_op=args.ddbe_hf_op,
+                   ddbe_nolf=bool(args.ddbe_nolf),
                    fgr=bool(args.fgr), fgr_mode=args.fgr_mode,
                    fgr_pos=args.fgr_pos,
+                   fgr_cross=bool(args.fgr_cross), fgr_cross_diff=bool(args.fgr_cross_diff),
+                   fgr_band=args.fgr_band,
+                   fgr_v3=bool(args.fgr_v3), fgr_ctx=args.fgr_ctx,
+                   fgr_gate_m=bool(args.fgr_gate_m), fgr_residual=bool(args.fgr_residual),
                    couple=bool(args.fgr_ddbe_couple), eff=bool(args.eff),
                    eff_mode=args.eff_mode, eff_lfdiff=bool(args.eff_lfdiff),
                    edge_branch=bool(args.edge_branch),
@@ -1147,7 +1484,7 @@ if __name__ == "__main__":
                    edge_gate=args.edge_gate,
                    sdf=args.sdf, sdf_tau=args.sdf_tau, ds=bool(args.ds),
                    dec_wrmm=args.dec_wrmm, dec_wrmm_op=args.dec_wrmm_op,
-                   dec_wrmm_mlkm=args.dec_wrmm_mlkm)
+                   dec_wrmm_mlkm=args.dec_wrmm_mlkm, dec_wrmm_nolf=args.dec_wrmm_nolf)
         if args.edge_fusion in ('abf', 'abftied'):
             net.attach_edge_fusion(kind=args.edge_fusion, init_gamma=args.edge_gamma)
         net = net.cuda()
@@ -1170,10 +1507,6 @@ if __name__ == "__main__":
                         no_mlkm=bool(args.wmren_no_mlkm),
                         enc=args.wmren_enc,
                         dec_wrmm=int(args.wmren_dec_wrmm)).cuda()
-    elif args.arch == 'xnet':
-        # 小波低/高频双分支 + X 形融合，返回 (out_lf, out_hf) 双输出
-        from networks.xnet import XNet
-        net = XNet(in_channels=1, num_classes=args.num_classes).cuda()
     elif args.arch == 'gobletnet':
         # 语义 + HF 双编码器，FAM 四级融合，单输出
         from networks.gobletnet import GobletNet
@@ -1211,12 +1544,13 @@ if __name__ == "__main__":
     else:
         net = ViT_seg(config_vit, img_size=args.img_size, num_classes=config_vit.n_classes,
                       edge_in=bool(args.edge_in), edge_op=args.edge_op,
-                      wavelet_basis=args.wavelet_basis,
                       ddbe_level=args.ddbe,
                       ddbe_hf_op=args.ddbe_hf_op,
+                      ddbe_nolf=bool(args.ddbe_nolf),
                       hf_branch=bool(args.hf_branch), hf_lambda=args.hf_lambda,
                       bdfr_v2=bool(args.bdfr_v2), bdfr_ddbe=bool(args.bdfr_ddbe),
                       bdfr_wave_op=args.bdfr_wave_op,
+                      bdfr_nolf=bool(args.bdfr_nolf),
                       ffusion=bool(args.ffusion),
                       edge_fusion=args.edge_fusion != 'none',
                       edge_gate='const' if args.edge_fusion == 'relconst' else 'spatial',
@@ -1227,6 +1561,10 @@ if __name__ == "__main__":
                       edge_gamma=args.edge_gamma,
                       r50_fdf=args.r50_fdf, fgr=bool(args.fgr),
                       fgr_mode=args.fgr_mode, fgr_pos=args.fgr_pos,
+                      fgr_cross=bool(args.fgr_cross), fgr_cross_diff=bool(args.fgr_cross_diff),
+                      fgr_band=args.fgr_band,
+                      fgr_v3=bool(args.fgr_v3), fgr_ctx=args.fgr_ctx,
+                      fgr_gate_m=bool(args.fgr_gate_m), fgr_residual=bool(args.fgr_residual),
                       brp=bool(args.brp), brp_levels=args.brp_levels,
                       brp_gate=bool(args.brp_gate), brp_control=bool(args.brp_control),
                       fd_mfea=bool(args.fd_mfea), fd_fgbr=bool(args.fd_fgbr),
@@ -1236,13 +1574,33 @@ if __name__ == "__main__":
                       sdf=args.sdf, sdf_tau=args.sdf_tau,
                       ds=bool(args.ds),
                       dec_wrmm=args.dec_wrmm, dec_wrmm_op=args.dec_wrmm_op,
-                   dec_wrmm_mlkm=args.dec_wrmm_mlkm).cuda()
+                   dec_wrmm_mlkm=args.dec_wrmm_mlkm, dec_wrmm_nolf=args.dec_wrmm_nolf).cuda()
     if args.arch != 'ccfr' and not args.no_pretrain:
         if args.arch == 'wmren' and args.wmren_enc in ('r50', 'r50deep', 'r50wrmm', 'r50seq'):
             # wmren 的 load_from 是空操作（WRMM 无可迁移形状）；R50 编码器臂单独吃 R50 那部分权重
             net.load_r50(weights=np.load(config_vit.pretrained_path))
         else:
             net.load_from(weights=np.load(config_vit.pretrained_path))
+
+    # 阶段一权重（ROST 两阶段）：必须在上面的 load_from 之后覆写，
+    # 且只允许改写器那几层缺失——其余任何缺失/多余都说明结构与阶段一的模型对不上
+    if getattr(args, 'init_ckpt', ''):
+        _sd = torch.load(args.init_ckpt, map_location='cpu')
+        if isinstance(_sd, dict) and 'state_dict' in _sd:
+            _sd = _sd['state_dict']
+        _sd = {(k[7:] if k.startswith('module.') else k): v for k, v in _sd.items()}
+        _missing, _unexpected = net.load_state_dict(_sd, strict=False)
+        _bad = [k for k in _missing if not ('fgr_modules.' in k or 'fgr_all.' in k)]
+        print('[init_ckpt] %s | missing=%d（非改写器 %d）| unexpected=%d'
+              % (args.init_ckpt, len(_missing), len(_bad), len(_unexpected)))
+        if _bad or _unexpected:
+            raise RuntimeError('[init_ckpt] 结构对不上：非改写器缺失 %s ；多余 %s'
+                               % (_bad[:5], list(_unexpected)[:5]))
+
+    # 冻结档：只动 requires_grad，前向图不变
+    if getattr(args, 'freeze', 'none') != 'none':
+        from trainer import apply_freeze
+        apply_freeze(net, args.freeze)
 
     trainer = {'Synapse': trainer_synapse, 'Carotid': trainer_synapse,}
     if args.arch == 'ccfr':

@@ -73,7 +73,7 @@
 
 (3) **BDFR-Net DDBE×4（ACAM 关，Haar，特征级解耦）**：90.9251% / 0.13712 / **HD 0.6292**（同快照 HD95 0.39286），ΔDice **+0.435**、ΔHD **−0.077**。未过 0.5 门槛，距离也未达 0.1 mm。
 
-(4) **BDFR-Net DDBE×4（ACAM 关，HF/LF 换单尺度拉普拉斯）**：90.9960% / 0.13577 / **HD 0.6581**（同快照 HD95 0.38370），ΔDice **+0.506**、ΔHD **−0.048**。Dice 刚过门槛，但 HD 只降 0.048 mm、且比 (3) 的 Haar 版还差 0.029，单 seed 不作强结论。
+(4) **已删除（2026-11-26）**：原「BDFR-Net DDBE×4，HF/LF 换单尺度拉普拉斯」臂保留了低频支，属口径做错的历史实验，读数与结论一并作废，不再引用；DDBE 的正确口径只有 lapf（全分辨率、无低频，见 §14 表 14-B）。
 
 (5) **R-GEF（自研可靠性门控边缘融合，+1.02M，γ₀=0）**：90.4039% / 0.14369 / 0.40554，ΔDice **−0.086**。训练后 γ 终值 −0.0044/+0.0013/−0.0005，模块实际处于关闭状态。
 
@@ -89,7 +89,7 @@
 
 (11) **abftied（ABF 归因对照：α_H=−α_L 绑定，参数完全匹配）**：90.1839% / 0.14776 / 0.42630，ΔDice **−0.306**、ΔHD95 **+0.010**。相对 (10) **−0.343**。
 
-(12) **ddbeCTL（DDBE 去分解对照：三支全吃普通特征 `--ddbe_hf_op plain`，结构/参数量与 (3) Haar 版逐位一致）**：90.5505% / 0.14400 / HD 0.71712，ΔDice **+0.060**、ΔHD +0.011。**归因结论：相对基线是噪声，而同参数 Haar 版 +0.435、拉普拉斯版 +0.506——DDBE 的增益几乎全部来自频率内容（分解本身），不是「三支拼接 + 1×1 改写」的结构**。回答了 (3) 遗留的机制问题。
+(12) **ddbeCTL（DDBE 去分解对照：三支全吃普通特征 `--ddbe_hf_op plain`，结构/参数量与 (3) Haar 版逐位一致）**：90.5505% / 0.14400 / HD 0.71712，ΔDice **+0.060**、ΔHD +0.011。**归因结论：相对基线是噪声，而同参数 Haar 版 +0.435——DDBE 的增益几乎全部来自频率内容（分解本身），不是「三支拼接 + 1×1 改写」的结构**。回答了 (3) 遗留的机制问题。
 
 (13) **A1 `--r50_fdf drdac`（FDFUNet DRDAC 挂 R50 编码器四级，残差钩子 + fuse 零初始化恒等起步，+16.58M → 36.81M）**：90.5246% / 0.14484 / HD 0.70419，ΔDice **+0.034**、ΔHD −0.002。不显著——论文消融中编码器侧唯一增益项（Table 9 DRDAC）在预训练强骨干上无效。
 
@@ -101,9 +101,9 @@
 
 (17) **DDBE×4+FGR 同点串联（`--ddbe 4 --fgr 1`，解码器每级输出先 DDBE 后 FGR，+9.95M → 30.17M，2026-11-10 `queue_fgr_ddbe_combo`）**：90.6318% / 0.14104 / HD 0.66315，ΔDice **+0.142**（vs 基线）、ΔHD −0.043。**相对两个单挂臂都是负值**：比 (3) DDBE 单挂 **−0.293**、比 (16) FGR 单挂 **−0.164**，HD（0.663）也不如 DDBE 单挂（0.629）。判负：**同一点的两个改写模块叠加不互补、互相覆盖**——(12) 已证 DDBE 增益来自频率内容，FGR 供给的同样是频率内容（拉普拉斯频带），信息冗余；多出来的 9.26M 注意力机器（SE/CBAM/转置卷积）反而把 FGR 的轻门控改写压掉。回应用户设定的对照问题（FGR 被 DDBE 覆盖还是互补）：强骨干上**被覆盖**。
 
-读法：(2) 频域融合在强骨干（R50）上无效；(3)(4) 同一模块（DDBE）从 Haar 换拉普拉斯后 ΔDice 从 +0.435 升到 +0.506，但两者都在单 seed 噪声带附近，距离改善也都没到 0.1 mm（HD −0.077 / −0.048，且换拉普拉斯后 HD 反而比 Haar 差 0.029），只能作为“方向证据”；(5)(6) 自研边缘融合两版都未过线，且 (5) 的直接原因是 γ 未离开 0（机制未启用），不能据此判定概念无效；(7) 去掉门控后与基线 −0.054，说明 R-GEF 在 R50 上不涨不是门控造成的，整条边缘注入支在强骨干上无效；(8) 换成容量大 30 倍的 MREF 级联（12 块）后反而 −0.115，排除“单个模块容量不足”这一解释；(9) FEM 文献模块同样无效，且 γ 全程 ≈0.10 在工作——至此在强骨干上测过的注入式融合（FreqFusion、FEM、R-GEF、MREF）全部判负；(10)(11) 按频带证据设计的自研 ABF 在 R50 上 +0.037 同样不显著，但归因对照 abftied −0.306（相对 untied −0.343），非对称频带分离方向上有微弱信号、远不过线。弱骨干臂（U-Net）进一步判负且归因方向反转，见 §7(2)。教训：DDBE 的正信号未必能经“残差注入”框架搬运——DDBE 是拼接三支后 1×1 重投影改写特征表示，与残差回注是两类机制。与 §6 的骨干强弱依赖结论一致。
+读法：(2) 频域融合在强骨干（R50）上无效；(3) Haar 版 DDBE +0.435，落在单 seed 噪声带附近、距离改善也没到 0.1 mm（HD −0.077），只能作为“方向证据”（含低频的拉普拉斯版臂已作废，见 (4)）；(5)(6) 自研边缘融合两版都未过线，且 (5) 的直接原因是 γ 未离开 0（机制未启用），不能据此判定概念无效；(7) 去掉门控后与基线 −0.054，说明 R-GEF 在 R50 上不涨不是门控造成的，整条边缘注入支在强骨干上无效；(8) 换成容量大 30 倍的 MREF 级联（12 块）后反而 −0.115，排除“单个模块容量不足”这一解释；(9) FEM 文献模块同样无效，且 γ 全程 ≈0.10 在工作——至此在强骨干上测过的注入式融合（FreqFusion、FEM、R-GEF、MREF）全部判负；(10)(11) 按频带证据设计的自研 ABF 在 R50 上 +0.037 同样不显著，但归因对照 abftied −0.306（相对 untied −0.343），非对称频带分离方向上有微弱信号、远不过线。弱骨干臂（U-Net）进一步判负且归因方向反转，见 §7(2)。教训：DDBE 的正信号未必能经“残差注入”框架搬运——DDBE 是拼接三支后 1×1 重投影改写特征表示，与残差回注是两类机制。与 §6 的骨干强弱依赖结论一致。
 
-> 未进表：seed 2024/3407 的 DDBE+lap 复跑使用了 **ACAM 开**，与 (3)(4) 的配置不同，按“ACAM 全关”的定稿口径不作结果引用（仅备查的 `metrics.csv` 读数：s2024 90.9342 / 0.1373 / HD 0.6576；s3407 91.0241 / 0.1352 / HD 0.6183——与 (4) 的 ACAM 关版不可混算 seed 均值）。
+> 2026-11-26 已删除：seed 2024/3407 的 DDBE+lap（含低频、且 ACAM 开）复跑读数，与 (4) 同属作废口径，不再保留备查条目。
 
 > 2026-11-10 增补 (12)–(16)（`queue_r50fdf_fgr` 队列，exit 0×5，HD 统一 medpy 口径）：(12) 机制对照干净落地——plain 版 +0.060 ≈ 噪声，坐实 DDBE 正信号归因于频率内容；(13)(14)(15) FDFUNet 渐进判负且负贡献主要来自 MFDF；(16) FGR 为本批唯一正信号（三项同向，+0.305），单 seed 不过线，建议 s2024/s3407 复核后再定去留。论文侧减法消融已同步回填（[study/fdfunet-reproduction.md](study/fdfunet-reproduction.md) §6.4）：UNet* 上单模块贡献 +0.13 / +0.03 / +0.17 全部 <0.5，与 R50 渐进互证——FDFUNet 的 +1.01 是整体结构收益，不是频域模块的。
 
@@ -169,14 +169,7 @@
 
 > 口径：Zhongnan 187 张测试切片；Z0/Z1 协议与 §5 相同（200ep / SGD 0.01 / bs4+ga2 / vitL0）。距离报 HD95，另附同快照 medpy hd。U-Net 行对照 §4(1) 基线（`test_curve.csv` 终点 86.5455 / 0.22500 / HD95 0.77117）。
 
-(1) **DDBE×4（ACAM 关，HF/LF 换单尺度拉普拉斯，同 §5(4) 配置）在 Zhongnan 上的成对复核**：
-
-| 臂 | Dice% | ASSD | HD95 | hd | ΔDice（参照 Z0） | ΔHD95 |
-|---|---|---|---|---|---|---|
-| 基线：R50（vitL0）直连（Z0） | 92.0041 | 0.12266 | 0.34046 | 0.56511 | — | — |
-| DDBE+lap（Z1） | 92.5592 | 0.11408 | 0.30899 | 0.52187 | **+0.555** | −0.031 |
-
-读法：与 SPARC 的 +0.506（§5(4)）模式完全一致——两个数据集都刚过 Dice 门槛，距离改善都不足 0.1 mm（HD95 −0.031 / hd −0.043）。**跨数据集方向一致是当前全项目最稳的正证据**，但仍为单 seed，强度同 §5(4)：方向证据，非定论。
+(1) **已删除（2026-11-26）**：原含低频 DDBE+lap 在 Zhongnan 上的成对复核（同 §5(4) 配置），口径做错，读数与「跨数据集方向一致」的结论一并作废，不再引用。
 
 (2) **弱骨干臂：U-Net + ABF / abftied**（对照 §4(1) 基线，快照名因 train.py 对 unet 重复追加 `_eg*` 后缀而含两段，内容正确）：
 
@@ -188,7 +181,7 @@
 
 读法：弱骨干上有历史空间（§6 表 6-C K2+拉普拉斯 +0.978），但 ABF 在 U-Net 上不仅没吃到，反而 −0.551（medpy hd 同向：1.157 / 1.170 vs 基线 1.14）；且归因方向与 R50 相反——R50 上 untied 比 tied 高 0.343（§5(10)(11)），U-Net 上 untied 反而比 tied 低 0.198。两臂合并结论：**非对称频带分离的归因信号跨骨干不稳定，ABF 整体判负**；「弱骨干有空间 → 频带搬运就能吃下空间」这条假设不成立。
 
-(3) 全局证据格局（截至本节）：强骨干（R50）上测过的全部融合/边缘模块——文献 FreqFusion、FEM，自研 R-GEF、MREF、ABF——**无一过线**；唯一两次刚过 Dice 门槛的是 DDBE+lap（文献 BDFR-Net 模块：SPARC +0.506 / Zhongnan +0.555），弱骨干上唯一大幅正信号是 K2+拉普拉斯 +0.978（§6 表 6-C）。下一步模块设计必须回答：为什么「特征级拼接重投影」（DDBE）有信号而一切「注入式回注」（R-GEF/MREF/FEM/ABF）无效。
+(3) 全局证据格局（截至本节）：强骨干（R50）上测过的全部融合/边缘模块——文献 FreqFusion、FEM，自研 R-GEF、MREF、ABF，以及 DDBE 的 lapf 版（§14 表 14-B）——**全部未过线**；曾读出过线的「含低频 DDBE+lap」臂已按口径错误删除（§5(4)），不再计入证据。弱骨干上唯一大幅正信号是 K2+拉普拉斯 +0.978（§6 表 6-C），与 DDBE 是不同宿主、不同位置、不同模块。
 
 (4) **弱骨干臂：U-Net + FGR / FGR+DDBE（2026-11-10，`queue_fgr_ddbe_combo`，exit 0×2，109.7 / 170.4 min）**。对照 §4(1) 基线，同协议成对比较（train.py 默认 SGD 0.01 + ce_dice，与 §4(1) 逐字一致；冒烟 IDENTITY 验证同 seed 基础权重逐位对齐）。HD 为 medpy 口径（基线精确值 1.13618，由同快照 `metrics.csv` 重算）：
 
@@ -531,7 +524,7 @@
 
 1. **四个臂全部不过门槛**，最大幅度是三项全叠的 +0.22 / −0.027。**一致性项从弱骨干的 +1.39 / −0.182 掉到 +0.05 / +0.006（HD 反向）**——与 cvartail、DL、RHD 的 R50 归零模式完全一致，是「损失侧改造只在弱骨干上兑现」的**第五条线索**。
 2. 有意思的是**叠加才是 R50 侧最好的一条**（+0.22 / −0.027，且 HD95 0.4163→0.4021、|Δarea| 1.83→1.91），三项各自几乎为零但同向，说明它们在 R50 上**互相不冲突**（不像 §5(17) 的 DDBE+FGR 同点互覆）。不过幅度距门槛仍差一倍以上，不作进一步主张。
-3. 结论：**R50 上不再投入损失侧**。结构侧唯一过线的仍是 BDFR2-na-bwlap（+0.505，§5(4)），见 §12 的臂 2。
+3. 结论：**R50 上不再投入损失侧**。结构侧那次「刚过 Dice 门槛」的 DDBE+lap 属含低频的错误口径，已删除（§5(4)）；R50 上现在没有任何结构臂过线。
 
 **11.3 无效臂：U-Net 三项全叠（NaN，2026-11-16）**
 
@@ -547,9 +540,9 @@
 | 臂 | 配置 | 宿主 | 结构单臂参照 | 损失单臂参照 | 读数 |
 |---|---|---|---|---|---|
 | U-FGREnc-RHD | `--arch unet --fgr 1 --fgr_pos enc` + `--loss rhd --rhd_term sym --rhd_w 0.5 --rhd_iters 6` | U-Net（from scratch） | FGREnc 88.6189 / ASSD 0.1760 / HD 0.92535（§7(5)） | RHD sym 88.2057 / 0.1815 / HD 0.88286（§10.1） | **89.5624 / 0.1642 / HD 0.89116 / HD95 0.51722 / \|ΔArea\| 2.40**（首跑 11-16 14:49 在 iter 4852/8800 被带崩、作废；11-18 06:47 重挂 → 09:52 收口 exit 0，185.8 min）。对 FGREnc **ΔDice +0.94 / ΔHD −0.034**；对 RHD 单挂 **ΔDice +1.36 / ΔHD +0.008** |
-| R50-BDFRlap-RHD | `--arch baseline --vit_layers 0 --bdfr_v2 1 --bdfr_acam 0 --bdfr_wave_op lap` + 同一 RHD | R50-TransUNet | BDFR2-na-bwlap 90.9957 / HD 0.65807（§5(4)） | RHD sym 在 R50 上 +0.15~+0.33 / −0.04~−0.06（§10.2a） | **取消**（2026-11-16 用户决策：TransUNet 线封存，见 [CLAUDE.md](../CLAUDE.md) 第 18 条） |
+| R50-BDFRlap-RHD | `--arch baseline --vit_layers 0 --bdfr_v2 1 --bdfr_acam 0 --bdfr_wave_op lap` + 同一 RHD | R50-TransUNet | 原参照臂（含低频 lap）已作废，§5(4) | RHD sym 在 R50 上 +0.15~+0.33 / −0.04~−0.06（§10.2a） | **取消**（2026-11-16 用户决策：TransUNet 线封存，见 [CLAUDE.md](../CLAUDE.md) 第 18 条） |
 
-判定（跑前登记）：臂 1 主判对 FGREnc 88.62 / HD 0.93，臂 2 主判对 90.9957 / HD 0.65807，主判 ΔDice ≥ +0.5 且 ΔHD ≤ −0.1 mm；过线后按 3 seed（42/317/1029）复核。臂 2 的损失参照随 RHD 在 R50 上判负（§10.2a）而改判为「结构改写之上，中性的距离损失是否仍有增量」——不当废臂。
+判定（跑前登记）：臂 1 主判对 FGREnc 88.62 / HD 0.93，主判 ΔDice ≥ +0.5 且 ΔHD ≤ −0.1 mm；臂 2 的对照臂（含低频 lap）已作废（§5(4)），本臂只剩损失侧的中性判断。过线后按 3 seed（42/317/1029）复核。
 
 读法（臂 1，2026-11-18 回填）：**Dice 可加、HD 不可加**。对 FGREnc 单挂是 +0.94 / −0.034，Dice 过 0.5 门槛、HD 差 0.066 mm 不够 −0.1；对 RHD 单挂是 +1.36 / **+0.008**——即叠上 FGR 之后 HD 反而比只加距离项差一点点。换句话说，FGR 的频带改写与区域 HD 项在 Dice（区域重合）上互补，在 HD（最坏一处）上互覆：两者都在压同一批贴边误差，叠加只是把 Dice 再抬一截，最坏点没有继续被压下去。按第 21 条这只能记「局部有效」，要做主张须先补 FGREnc 在 42/317/1029 的对照臂与 3 seed 复核。
 
@@ -582,6 +575,304 @@
 
 读法（2026-11-18 回填）：**13 臂无一过线，而且不是「都接近零」，是整族负偏**——Dice 有 12/13 为负，最大正幅只有 cons 的 +0.095，HD 最好的是 rhd-ah 的 −0.042（不到有效线的四成），最差的是 lfa 的 +0.161。**跑前登记的两条预期全部落空**：① RHD-sym 预期 +0.6~+1.2 / −0.10~−0.20，实测 −0.243 / +0.014；② 若最强一条也只有 +0.2 级，则「损失只在弱骨干上有效」升级为「只在无预训练骨干上有效」——本批正是触发条件，结论按后者记。机制上这与 §10.2a（R50 + DecoderCup）完全同向：两条 ResNet50 宿主合计 **32 个损失 run**（§13 的 13 个 + §10.2a/§10.3c/§11.2/§8/§8.2 的 19 个；同一臂的多 seed 各计一 run）没有一条过门槛，因此「损失侧改造在本任务上只对无预训练骨干兑现」现在有两条互补宿主的实测支撑，不再是单线外推。**未纳入本批**：`--sdf aux`（几何场回归）与 `--ds 1`（多尺度深监督）在本宿主需给 `unet_dec` 加辅助头（`train.py` L469-472 只放开 `baseline` 与 `unet`，属网络改动），故只在 R50 + DecoderCup 上有读数（§11.2 四臂，+0.02~+0.22 / −0.027~−0.011，均不过线）。
 
+## 14. a0 协议 2×2 消融表（2026-11-22 建表：baseline / FGR / RHD / 组合；DDBE 只在表 14-B 的 lapf 口径出现）
+
+口径：`--list_dir ./lists/lists_official`（SPARC 测试 160、Zhongnan 测试 191）、`--recipe a0`、seed 42、bs8 + ga1（真批 8）、100 epoch、best-val 选模；指标为各快照 `metrics.csv` 逐例平均（Dice% / ASSD mm / HD mm）。骨干两种：U-Net = `--arch unet --unet_style plain --unet_base 64`（from scratch，28.95 M）；ResNet+DecoderCup = `--arch baseline --vit_layers 0`（ImageNet21k 预训练 R50 + DecoderCup）。FGR = `--fgr 1`（解码器四级）；RHD = `--loss rhd --rhd_base bce_dice_sum --rhd_term sym --rhd_w 0.5`。
+
+| 骨干 | 数据集 | 臂 | Dice | ASSD | HD | 状态 |
+|---|---|---|---|---|---|---|
+| U-Net | SPARC | baseline | 88.831 | 0.17515 | 0.8494 | 已落盘 |
+| U-Net | SPARC | FGR | 90.204 | 0.14954 | 0.7619 | 已落盘 |
+| U-Net | SPARC | RHD I6 | 89.421 | 0.16377 | 0.8754 | 已落盘 |
+| U-Net | SPARC | FGR+RHD I6 | 90.325 | 0.14711 | 0.7061 | 已落盘（52 min） |
+| U-Net | Zhongnan | baseline | 90.472 | 0.15387 | 0.7223 | 已落盘 |
+| U-Net | Zhongnan | FGR | 91.747 | 0.12914 | 0.5416 | 已落盘 |
+| U-Net | Zhongnan | RHD I6 | 90.499 | 0.15388 | 0.7349 | 已落盘 |
+| U-Net | Zhongnan | FGR+RHD I6 | 91.800 | 0.12721 | 0.5142 | 已落盘（65.5 min） |
+| ResNet+DecoderCup | SPARC | baseline | 90.517 | 0.14392 | 0.6871 | 已落盘 |
+| ResNet+DecoderCup | SPARC | FGR | 90.545 | 0.14882 | 0.7423 | 已落盘 |
+| ResNet+DecoderCup | SPARC | RHD I2 | 90.399 | 0.14658 | 0.7361 | 已落盘 |
+| ResNet+DecoderCup | SPARC | FGR+RHD I2 | 90.337 | 0.14797 | 0.6990 | 已落盘（16.5 min） |
+| ResNet+DecoderCup | Zhongnan | baseline | 91.734 | 0.13038 | 0.5600 | 已落盘 |
+| ResNet+DecoderCup | Zhongnan | FGR | 91.393 | 0.13660 | 0.5767 | 已落盘 |
+| ResNet+DecoderCup | Zhongnan | RHD I2 | 91.908 | 0.12678 | 0.5438 | 已落盘 |
+| ResNet+DecoderCup | Zhongnan | FGR+RHD I2 | 92.350 | 0.11969 | 0.4989 | 已落盘（21 min） |
+
+表 14-B｜DDBE lapf 口径（低频与高频一并换成一次全分辨率 4 邻域 Laplacian，不建低频支；2026-11-24 ~ 11-25 落盘，与 `docs\a0_DDBE_2x2消融表.docx` 同一套数）
+
+口径与上表相同（a0 配方、`lists_official`、seed 42、bs8 ga1、100 epoch、best-val 选模），只把 DDBE 换成 lapf 版：U-Net 侧 `--ddbe 4 --ddbe_hf_op lapf --ddbe_nolf 1`，ResNet+DecoderCup 侧 `--bdfr_v2 1 --bdfr_wave_op lapf --bdfr_nolf 1`；RHD 仍为 U-Net I6 / R50 I2。指标由各快照 `metrics.csv` 逐例重算，ΔArea 取逐例预测面积减标注面积（mm²）后的绝对值均值。
+
+| 骨干 | 数据集 | 臂 | Dice | ASSD | HD | \|ΔArea\| |
+|---|---|---|---|---|---|---|
+| U-Net | SPARC | DDBE+lapf | 89.843 | 0.15762 | 0.8230 | 2.08 |
+| U-Net | SPARC | DDBE+lapf+RHD I6 | 88.839 | 0.17221 | 0.8550 | 2.44 |
+| U-Net | Zhongnan | DDBE+lapf | 90.977 | 0.14276 | 0.6562 | 1.61 |
+| U-Net | Zhongnan | DDBE+lapf+RHD I6 | 90.472 | 0.15083 | 0.6692 | 1.90 |
+| ResNet+DecoderCup | SPARC | DDBE+lapf | 90.376 | 0.14727 | 0.7472 | 2.09 |
+| ResNet+DecoderCup | SPARC | DDBE+lapf+RHD I2 | 90.309 | 0.15049 | 0.7908 | 2.37 |
+| ResNet+DecoderCup | Zhongnan | DDBE+lapf | 92.009 | 0.12565 | 0.5471 | 1.48 |
+| ResNet+DecoderCup | Zhongnan | DDBE+lapf+RHD I2 | 91.739 | 0.12997 | 0.5614 | 1.65 |
+
+读法（2026-11-25）：
+
+- 对同格 baseline：U-Net×SPARC 88.831 → 89.843，HD 0.8494 → 0.8230，ASSD 与面积同步改善，是八格里最干净的一条正收益；U-Net×Zhongnan 90.472 → 90.977、HD 0.7223 → 0.6562；ResNet×Zhongnan 91.734 → 92.009、HD 0.5600 → 0.5471。**ResNet×SPARC 是唯一双负**：Dice 90.517 → 90.376、HD 0.6871 → 0.7472，说明结构项在强骨干上不成立的老结论在 lapf 口径下依旧。
+- RHD 叠在 lapf DDBE 上 **4/4 负收益**：Dice 分别 −1.004 / −0.505 / −0.067 / −0.270，HD 分别 +0.032 / +0.013 / +0.044 / +0.014，四项全是 Dice 下降且 HD 变差，没有一格是平的，所以 lapf 只在单挂时成立、不能叠 RHD。（含 LF 的旧八格已按口径错误删除，不再参与对比。）
+- ResNet×Zhongnan 的 92.009 是本格 DDBE 的最好 Dice，但全表最好仍是 FGR+RHD I2 的 92.350 / 0.4989；HD 0.5471 也仍差于 0.4989。
+
+排期：缺的 4 个组合臂（U-Net 侧 I6、ResNet 侧 I2，按 2026-11-22 用户更正后的表头）已置于清单 `scripts\manifests\a0_table_20261122.csv` 的 p=40 段（单调度器 `queue_gpu_supervisor.ps1` 串行执行），其余 6 臂（R50 的含低频 DDBE 四臂、nolf 两臂）顺延在其后，其中含低频四臂后经 2026-11-26 判定作废；**2026-11-22 17:56 该批 10 臂全部 exit 0，a0 消融表关账**。判定口径仍是 Dice 增益 ≥ +0.5 与 HD 下降 ≥ 0.1 mm（相对同格 baseline，单 seed 只作筛选）。
+
+读法（2026-11-24 整理：只列绝对值读数）：
+
+- **U-Net×SPARC**：baseline 88.831 / 0.8494，FGR 90.204 / 0.7619，RHD I6 89.421 / 0.8754，FGR+RHD I6 90.325 / 0.7061。本格只有 FGR+RHD 同时守住两个门槛。
+- **U-Net×Zhongnan**：baseline 90.472 / 0.7223，FGR 91.747 / 0.5416，RHD I6 90.499 / 0.7349，FGR+RHD I6 91.800 / 0.5142。FGR 与 FGR+RHD 两个门槛都过且读数几乎同档；RHD 单挂等于 baseline。
+- **ResNet+SPARC**：baseline 90.517 / 0.6871，FGR 90.545 / 0.7423，RHD I2 90.399 / 0.7361，FGR+RHD I2 90.337 / 0.6990。四条臂里没有一条同时改善 Dice 与 HD，HD 都不低于 0.687。
+- **ResNet+Zhongnan**：baseline 91.734 / 0.5600，FGR 91.393 / 0.5767，RHD I2 91.908 / 0.5438，FGR+RHD I2 92.350 / 0.4989。FGR+RHD 的 Dice 与 HD 都是本格最好的读数，按门槛判「局部有效」。
+
+补充：原表 14-A 里 DDBE+lap 与 DDBE+lap+RHD 八行（含低频支）已于 2026-11-26 按用户判定删除，DDBE 的读数只看上方表 14-B 的 lapf 口径。
+
+## 15. a0 协议解码器侧结构行（WRDM / +RHD）
+
+口径与 §14 相同（`--recipe a0`、`lists_official`、seed 42、bs8 ga1、100 epoch、best-val 选模）。结构项 = `--dec_wrmm 1 --dec_wrmm_op lap`（WRDM 挂在解码器四级输出之后，U-Net 侧通道 512/256/128/64、DecoderCup 侧 256/128/64/16）；`+RHD` 在 WRDM 之上叠 `--loss rhd --rhd_base bce_dice_sum --rhd_term sym --rhd_w 0.5`（U-Net 侧 I6、R50 侧 I2）。参数：Plain U-Net 28.95 M → WRDM 48.81 M；R50+DecoderCup 的解码段 20.22 M → 25.15 M（+4.92 M）。
+
+**口径变更（2026-11-24 用户指令）：低频一律去掉。** 解码器频带支统一改用 `--dec_wrmm 1 --dec_wrmm_op lap --dec_wrmm_nolf 1`（`use_lowfreq=False`，左支只保留三支高频细节，各级 1×1 由 4C 降到 3C：DecoderCup 宿主省 86,272、Plain U-Net 宿主省 348,160），此前保留 LL 的四条 WRDM 臂以及挂在 WRDM 上的 MLKM 分支全部停用。**本表当前四条 nolf 旧臂（2026-11-22 落盘）当时是搭在含 MLKM 的全量配置上跑的，不构成「仅去低频」的干净读数，已移出本表**；`WRDM(lap)+nolf`（不含 MLKM）四臂尚未跑，落盘后按新行补入。
+
+表 15-A｜骨干 = Plain U-Net（`--arch unet --unet_style plain --unet_base 64`，from scratch）
+
+| 数据集 | 臂 | Dice | ASSD | HD |
+|---|---|---|---|---|
+| SPARC | baseline | 88.831 | 0.17515 | 0.8494 |
+| SPARC | WRDM(lap) | 89.859 | 0.15447 | 0.7770 |
+| SPARC | +RHD I6 | 88.349 | 0.17935 | 0.8575 |
+| Zhongnan | baseline | 90.472 | 0.15387 | 0.7223 |
+| Zhongnan | WRDM(lap) | 90.811 | 0.14734 | 0.6709 |
+| Zhongnan | +RHD I6 | 90.646 | 0.14944 | 0.6703 |
+
+表 15-B｜骨干 = ResNet50 + DecoderCup（`--arch baseline --vit_layers 0`，ImageNet21k 预训练）
+
+| 数据集 | 臂 | Dice | ASSD | HD |
+|---|---|---|---|---|
+| SPARC | baseline | 90.517 | 0.14392 | 0.6871 |
+| SPARC | WRDM(lap) | 90.320 | 0.14723 | 0.6980 |
+| SPARC | +RHD I2 | 90.239 | 0.14788 | 0.7287 |
+| Zhongnan | baseline | 91.734 | 0.13038 | 0.5600 |
+| Zhongnan | WRDM(lap) | 91.752 | 0.12934 | 0.5541 |
+| Zhongnan | +RHD I2 | 91.718 | 0.13036 | 0.5480 |
+
+读法（2026-11-24 整理：只列绝对值读数）：
+
+- **U-Net×SPARC**：WRDM 89.859 / 0.15447 / 0.7770，ASSD 与 HD 都是本节最低的一档，但仍守不住 −0.1 mm 的门槛。
+- **U-Net×Zhongnan**：WRDM 90.811 / 0.14734 / 0.6709，三项都优于同格 baseline 的 90.472 / 0.15387 / 0.7223，HD 仍差一点未进门槛。
+- **ResNet+SPARC**：baseline 90.517 / 0.6871，WRDM 90.320 / 0.6980，+RHD 90.239 / 0.7287，三条臂的 Dice 都不高于 baseline、HD 都不低于 0.687，无一条进门槛。
+- **ResNet+Zhongnan**：baseline 91.734 / 0.5600，WRDM 91.752 / 0.5541，+RHD 91.718 / 0.5480，三条臂与 baseline 同档，HD 都在 0.54–0.56，远未到门槛要求。
+- **+RHD 与 WRDM 互斥**：SPARC 88.349 / 0.17935 / 0.8575，三项都低于同格 baseline；该臂训练正常（best-val ep41，val 88.36、test 88.35，无 NaN 无中断），是两项互斥而非崩溃。Zhongnan 90.646 / 0.14944 / 0.6703，同样低于 WRDM 单挂。对照 FGR 上叠 RHD 能保住 90.325 / 0.7061，组合是否可加取决于具体结构项。
 
 
 
+
+
+
+
+
+
+
+
+
+
+## 16. a0 协议损失轴总表（2026-11-30 回填）
+
+口径与 §14 完全一致：`--recipe a0`（AdamW、lr 1e-4、wd 0.01、cosine→1e-6、grad clip 1.0、主损失 BCEWithLogits + soft Dice 各 1.0）、`--list_dir ./lists/lists_official`（SPARC 测试 160、Zhongnan 测试 191）、seed 42、bs8 + ga1、100 epoch、best-val 选模。骨干两种：R50+DecoderCup = `--arch baseline --vit_layers 0`；Plain U-Net = `--arch unet --unet_style plain --unet_base 64`。**所有读数由各快照 `metrics.csv` 逐例平均重算**（Dice 三位小数、ASSD/HD 五位小数），不取日志里两位小数的 test summary。
+
+重算与复核：`scripts\collect_a0_loss_results.py` → `logs\queue\a0_loss_summary.csv`；本节表格由 `scripts\gen_results_s16.py` 从该汇总生成。收口判据用日志是否出现 `test summary`，不看 `exit_code`——调度器接管孤儿 trainer 后会把 exit_code 写成 `adopted`，只认 0 会静默漏掉已跑完的臂（2026-11-30 踩到）。
+
+表 16-A｜RHD top-k 剖面（骨干统一 R50+DecoderCup）
+
+公共旗标：`--loss rhd --rhd_base bce_dice_sum --rhd_term sym --rhd_profile topk --rhd_topk_scale 16`。漏检侧与错检侧**各自**按纯距离取最远 k 个像素，排序键与候选集 detach，梯度只经概率图逐像素回流。`shape` 只改入选之后罚多重（linear=r、sqrt=√r、unit=1，r=d/16），不改谁入选。
+
+| 数据集 | 臂 | k | shape | w | best ep | Dice | ASSD | HD | HD95 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Zhongnan | baseline | — | — | — | — | 91.734 | 0.13038 | 0.55998 | 0.37040 |
+| Zhongnan | topk k16 | 16 | linear | 0.005 | 50 | 91.870 | 0.12712 | 0.52590 | 0.34650 |
+| Zhongnan | topk k64 | 64 | linear | 0.012 | 50 | 91.962 | 0.12496 | 0.52524 | 0.35067 |
+| Zhongnan | topk k256 | 256 | linear | 0.032 | 25 | 91.528 | 0.13508 | 0.58444 | 0.37401 |
+| Zhongnan | topk k64 dose3x | 64 | linear | 0.036 | 59 | 91.922 | 0.12663 | 0.52831 | 0.34919 |
+| Zhongnan | topk k64 dosehi | 64 | linear | 0.06 | 59 | 91.918 | 0.12689 | 0.53249 | 0.35020 |
+| Zhongnan | topk k64 dosexhi | 64 | linear | 0.12 | 57 | 91.863 | 0.12810 | 0.53694 | 0.35235 |
+| Zhongnan | topk k64 dosew25 | 64 | linear | 0.25 | 53 | 91.779 | 0.13033 | 0.57003 | 0.36819 |
+| Zhongnan | topk k64 dosew5 | 64 | linear | 0.5 | 45 | 91.816 | 0.12840 | 0.54733 | 0.35760 |
+| Zhongnan | topk k64 schedfast | 64 | linear | 0→0.06 | 59 | 91.884 | 0.12698 | 0.53294 | 0.35738 |
+| Zhongnan | topk k64 unit | 64 | unit | 0.02 | 74 | 91.862 | 0.12712 | 0.53251 | 0.35581 |
+| Zhongnan | topk k64 sqrt | 64 | sqrt | 0.018 | 50 | 91.890 | 0.12602 | 0.52576 | 0.35106 |
+| SPARC | baseline | — | — | — | — | 90.517 | 0.14392 | 0.68709 | 0.43162 |
+| SPARC | topk k16 | 16 | linear | 0.005 | 38 | 90.108 | 0.15012 | 0.69356 | 0.44349 |
+| SPARC | topk k64 | 64 | linear | 0.012 | 46 | 90.324 | 0.14629 | 0.69201 | 0.41694 |
+| SPARC | topk k256 | 256 | linear | 0.032 | 82 | 90.477 | 0.14551 | 0.68692 | 0.42736 |
+| SPARC | topk k64 dose3x | 64 | linear | 0.036 | 38 | 90.421 | 0.14505 | 0.68214 | 0.41277 |
+| SPARC | topk k64 dosehi | 64 | linear | 0.06 | 63 | 90.234 | 0.14908 | 0.72950 | 0.44704 |
+| SPARC | topk k64 dosexhi | 64 | linear | 0.12 | 46 | 90.391 | 0.14411 | 0.67636 | 0.41054 |
+| SPARC | topk k64 dosew25 | 64 | linear | 0.25 | 49 | 90.232 | 0.14653 | 0.67947 | 0.41625 |
+| SPARC | topk k64 dosew5 | 64 | linear | 0.5 | 51 | 90.045 | 0.15121 | 0.74232 | 0.45021 |
+| SPARC | topk k64 schedfast | 64 | linear | 0→0.06 | 40 | 90.444 | 0.14393 | 0.66205 | 0.40295 |
+| SPARC | topk k64 unit | 64 | unit | 0.02 | 50 | 90.355 | 0.14640 | 0.72499 | 0.42597 |
+| SPARC | topk k64 sqrt | 64 | sqrt | 0.018 | 44 | 90.142 | 0.14873 | 0.73318 | 0.43575 |
+
+w 的取法：k16/k64/k256 的 0.005/0.012/0.032 按 k 归一（分母是 k，量级随 k 变）；unit 的 0.020、sqrt 的 0.018 是按各自梯度范数比 ρ 反算到与 k64-linear 同一梯度份额（探针 `scripts\probe_topk_grad.py`，ZN 基线 8 批×bs4：linear ρ=16.87、sqrt 10.94、unit 9.96），因此 shape 之间是等剂量对照。dose3x/dosehi 是纯剂量臂。
+
+表 16-B｜RHD 其它聚合剖面（mean / tail，骨干 R50+DecoderCup）
+
+| 数据集 | 臂 | profile | I | p | w | best ep | Dice | ASSD | HD |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Zhongnan | baseline | — | — | — | — | — | 91.734 | 0.13038 | 0.55998 |
+| Zhongnan | mean I16 | mean | 16 | 4.0 | 0.19 | 25 | 91.588 | 0.13384 | 0.57422 |
+| Zhongnan | tail p1 I16 | tail | 16 | 1.0 | 0.41 | 38 | 91.876 | 0.12726 | 0.52314 |
+| Zhongnan | tail p2 I8 | tail | 8 | 2.0 | 0.18 | 50 | 91.990 | 0.12563 | 0.52245 |
+| SPARC | baseline | — | — | — | — | — | 90.517 | 0.14392 | 0.68709 |
+| SPARC | mean I16 | mean | 16 | 4.0 | 0.19 | 38 | 90.199 | 0.14966 | 0.73582 |
+| SPARC | tail p1 I16 | tail | 16 | 1.0 | 0.41 | 74 | 90.585 | 0.14210 | 0.66294 |
+| SPARC | tail p2 I8 | tail | 8 | 2.0 | 0.18 | 38 | 89.837 | 0.15592 | 0.71556 |
+
+表 16-C｜CVaR 距离尾项与 RHD+CVaR 双窗
+
+cvartail = `--loss cvartail --tl_w 0.1 --tl_q 0.1 --tl_area_w 0.05`：逐像素误差 e=|p−gt|·clamp((d−d0)/d0, max=3)，按 e 取全图 top-q 比例后**取均值**。rhdcvar = `--loss rhdcvar --hyb_w_in 0.65 --hyb_w_far 0.07 --hyb_iters 16 --hyb_p 1.0 --hyb_q 0.02`：距离 ≤I 交 RHD tail、>I 交 CVaR，两窗以 I 为界。
+
+| 数据集 | 臂 | 骨干 | best ep | Dice | ASSD | HD |
+| --- | --- | --- | --- | --- | --- | --- |
+| Zhongnan | R50 baseline | — | — | 91.734 | 0.13038 | 0.55998 |
+| Zhongnan | U-Net baseline | — | — | 90.472 | 0.15387 | 0.72230 |
+| Zhongnan | R50 cvartail | R50+DC | 22 | 91.566 | 0.13405 | 0.55484 |
+| Zhongnan | U-Net cvartail | U-Net | 66 | 90.518 | 0.15394 | 0.72524 |
+| Zhongnan | R50 rhdcvar | R50+DC | 25 | 91.451 | 0.13509 | 0.56263 |
+| Zhongnan | U-Net rhdcvar | U-Net | 50 | 90.454 | 0.14944 | 0.64336 |
+| SPARC | R50 baseline | — | — | 90.517 | 0.14392 | 0.68709 |
+| SPARC | U-Net baseline | — | — | 88.831 | 0.17515 | 0.84940 |
+| SPARC | R50 cvartail | R50+DC | 38 | 89.905 | 0.15605 | 0.72654 |
+| SPARC | U-Net cvartail | U-Net | 61 | 89.231 | 0.16459 | 0.82112 |
+| SPARC | R50 rhdcvar | R50+DC | 82 | 90.532 | 0.14191 | 0.67198 |
+| SPARC | U-Net rhdcvar | U-Net | 76 | 88.787 | 0.17039 | 0.83408 |
+
+表 16-D｜Boundary Loss（`--loss boundary --bl_base bce_dice_sum --bl_w 5.0`）
+
+bl-sch = `--bl_sched linear --bl_w0 0 --bl_w1 5.0 --bl_ramp_frac 0.65`（起始小末段大）；其余为 const。ddbeLapF = DDBE lapf 口径；fgr = 叠 `--fgr 1`。
+
+| 数据集 | 臂 | 骨干 | bl_sched | best ep | Dice | ASSD | HD |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Zhongnan | R50 baseline | — | — | — | 91.734 | 0.13038 | 0.55998 |
+| Zhongnan | U-Net baseline | — | — | — | 90.472 | 0.15387 | 0.72230 |
+| Zhongnan | R50 Boundary | R50+DC | const | 59 | 91.914 | 0.12661 | 0.53375 |
+| Zhongnan | R50 Boundary sched | R50+DC | linear | 45 | 91.688 | 0.13015 | 0.54133 |
+| Zhongnan | R50 Boundary+DDBElapf | R50+DC | const | 48 | 91.646 | 0.13181 | 0.56859 |
+| Zhongnan | R50 Boundary+FGR | R50+DC | const | 86 | 92.329 | 0.11948 | 0.48854 |
+| Zhongnan | U-Net Boundary | U-Net | const | 72 | 90.521 | 0.15293 | 0.73169 |
+| Zhongnan | U-Net Boundary sched | U-Net | linear | 65 | 90.556 | 0.15393 | 0.72075 |
+| Zhongnan | U-Net Boundary+DDBElapf | U-Net | const | 65 | 90.695 | 0.14594 | 0.65738 |
+| Zhongnan | U-Net Boundary+FGR | U-Net | const | 74 | 91.663 | 0.13065 | 0.53601 |
+| SPARC | R50 baseline | — | — | — | 90.517 | 0.14392 | 0.68709 |
+| SPARC | U-Net baseline | — | — | — | 88.831 | 0.17515 | 0.84940 |
+| SPARC | R50 Boundary | R50+DC | const | 38 | 89.974 | 0.15254 | 0.68654 |
+| SPARC | R50 Boundary sched | R50+DC | linear | 38 | 90.108 | 0.14922 | 0.66085 |
+| SPARC | R50 Boundary+DDBElapf | R50+DC | const | 30 | 90.046 | 0.15331 | 0.75322 |
+| SPARC | R50 Boundary+FGR | R50+DC | const | 71 | 90.776 | 0.14129 | 0.68599 |
+| SPARC | U-Net Boundary | U-Net | — | 68 | 89.113 | 0.17051 | 0.87209 |
+| SPARC | U-Net Boundary sched | U-Net | linear | 45 | 88.172 | 0.18629 | 0.91831 |
+| SPARC | U-Net Boundary+DDBElapf | U-Net | const | 77 | 89.471 | 0.16504 | 0.86285 |
+| SPARC | U-Net Boundary+FGR | U-Net | const | 88 | 90.236 | 0.14983 | 0.73074 |
+
+表 16-E｜其它损失单挂（骨干 R50+DecoderCup）
+
+mom = `--loss mom --mom_w 1.0`；bdice = `--loss bdice --bdice_w 0.5 --bdice_tau 2`；farfp = `--loss farfp --dl_far_w 0.1 --dl_area_w 0.05 --dl_margin 10`。
+
+| 数据集 | 臂 | loss | best ep | Dice | ASSD | HD |
+| --- | --- | --- | --- | --- | --- | --- |
+| Zhongnan | baseline | — | — | 91.734 | 0.13038 | 0.55998 |
+| Zhongnan | mom | mom | 70 | 91.830 | 0.12763 | 0.53321 |
+| Zhongnan | bdice | bdice | 57 | 91.755 | 0.13155 | 0.54844 |
+| Zhongnan | farfp | farfp | 50 | 91.808 | 0.12802 | 0.53588 |
+| SPARC | baseline | — | — | 90.517 | 0.14392 | 0.68709 |
+| SPARC | mom | mom | 63 | 90.316 | 0.14549 | 0.67890 |
+| SPARC | bdice | bdice | 50 | 90.488 | 0.14586 | 0.72759 |
+| SPARC | farfp | farfp | 59 | 90.266 | 0.15010 | 0.73465 |
+
+表 16-F｜ROST 冻结微调（**非 100 epoch 口径，不可与上各表直接并列**）
+
+协议：从 **a0 baseline 快照**（无 FGR）载入，`--freeze` 只放开指定组，`--max_epochs 40`、`base_lr 1e-3`。fgr 档只训 FGR 改写核 691,568 参数 = 全模型 3.31%；fgr_head 加头、fgr_dec 放开整个解码段。因此本节衡量的是「冻结主干后单独训练模块」能否追上从头联合训练，**对照基准是 baseline 而非 §14 的 FGR 100ep 行**。
+
+| 数据集 | 臂 | freeze | epoch | best ep | Dice | ASSD | HD |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Zhongnan | baseline | — | — | — | 91.734 | 0.13038 | 0.55998 |
+| Zhongnan | ROST fgr | fgr | 40 | 16 | 91.782 | 0.12928 | 0.55033 |
+| Zhongnan | ROST fgrhead | fgr_head | 40 | 16 | 91.801 | 0.12871 | 0.54930 |
+| Zhongnan | ROST fgrdec | fgr_dec | 40 | 13 | 91.682 | 0.13127 | 0.55765 |
+| SPARC | baseline | — | — | — | 90.517 | 0.14392 | 0.68709 |
+| SPARC | ROST fgr | fgr | 40 | 2 | 90.547 | 0.14324 | 0.68823 |
+| SPARC | ROST fgrhead | fgr_head | 40 | 2 | 90.546 | 0.14338 | 0.69126 |
+| SPARC | ROST fgrdec | fgr_dec | 40 | 12 | 90.421 | 0.14604 | 0.70255 |
+
+表 16-G｜FGR+RHD 门控加权（骨干 Plain U-Net）
+
+`--rhd_gate 1`：RHD 逐图权重 w=1+γ·m，m 取自 FGR 的门控高频响应（`networks/fgr.py` 的 `last_gated_hf`，逐图按最大值归一到 [0,1]）。RHD 为 I6。
+
+| 数据集 | 臂 | gate | best ep | Dice | ASSD | HD |
+| --- | --- | --- | --- | --- | --- | --- |
+| Zhongnan | baseline | — | — | 90.472 | 0.15387 | 0.72230 |
+| Zhongnan | FGR+RHD I6 gated | 1 | 74 | 91.738 | 0.13014 | 0.53572 |
+| SPARC | baseline | — | — | 88.831 | 0.17515 | 0.84940 |
+| SPARC | FGR+RHD I6 gated | 1 | 82 | 90.430 | 0.15058 | 0.75572 |
+
+表 16-H｜FGR-Cross 与 FGR-v3（骨干 R50+DecoderCup，同一批清单 `topk_dose_fgrv3_20261130.csv`）
+
+公共旗标：`--fgr 1 --fgr_pos dec --fgr_mode whole`。xfix = `--fgr_cross 1`，2026-11-30 接线修复后第一次真正生效——hf 取编码器 skip、lf 取解码支（旧接线下 skip 从未传入，见勘误 2）；xfix-diff 再加 `--fgr_cross_diff 1`（hf 取 relu(hf_skip − hf_x)、lf 取 lf_up − lf_skip，只搬运 skip 独有的细节与上采样独有的低频）。v3 = `--fgr_v3 1`（替代式三源门控融合，lf 取编码器更深层 ctx）：rep = 直接替代，res = 加 `--fgr_residual 1` 回退残差版，agg = `--fgr_ctx agg`（ctx 自顶向下级联聚合全部更深层）。指标口径同 16-A。
+
+| 数据集 | 臂 | 配置 | best ep | Dice | ASSD | HD | HD95 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Zhongnan | baseline | — | — | 91.734 | 0.13038 | 0.55998 | 0.37040 |
+| Zhongnan | xfix-raw | fgr_cross | 80 | 92.238 | 0.12381 | 0.55921 | 0.36350 |
+| Zhongnan | xfix-diff | fgr_cross + diff | 49 | 92.202 | 0.12295 | 0.50305 | 0.33998 |
+| Zhongnan | v3-rep | fgr_v3 替代 | 23 | 92.287 | 0.12066 | 0.51146 | 0.33511 |
+| Zhongnan | v3-res | fgr_v3 + residual | 47 | 92.144 | 0.12298 | 0.50580 | 0.33990 |
+| SPARC | baseline | — | — | 90.517 | 0.14392 | 0.68709 | 0.43162 |
+| SPARC | xfix-raw | fgr_cross | 38 | 90.792 | 0.14224 | 0.68361 | 0.43104 |
+| SPARC | xfix-diff | fgr_cross + diff | 33 | 90.388 | 0.14489 | 0.71104 | 0.42301 |
+| SPARC | v3-rep | fgr_v3 替代 | 53 | 90.349 | 0.15235 | 0.72106 | 0.45283 |
+| SPARC | v3-res | fgr_v3 + residual | 81 | 90.373 | 0.15144 | 0.71564 | 0.45631 |
+
+（v3-agg 两臂尚无读数：SPARC 一臂 2026-11-30 21:24 首跑崩在 agg 横向投影通道数上，已修复重排队；Zhongnan 一臂在队，落盘后本表自动带出。）
+
+读法（2026-11-30 整理，只列绝对值）：
+
+- **top-k 剖面**：Zhongnan 侧 k64 的 91.962 / 0.12496 / 0.52524 是全族最好，k256 的 91.528 / 0.13508 / 0.58444 最差，呈倒 U；SPARC 侧七臂 Dice 落在 90.108–90.477，无一高于同格 baseline 90.517，且 k 越大越贴近 baseline。**两库方向相反**，没有一致的尾部集中度效应，机制判据未通过。
+- **剂量**：Zhongnan dose3x 91.922、dosehi 91.918 与 k64 的 91.962 同档；SPARC dose3x 90.421 仍低于 baseline。权重从 0.012 拉到 0.06 没有改变结论。
+- **形状**：unit（入选后等权、完全不看距离）Zhongnan 91.862 对 linear 91.962、SPARC 90.355 对 90.324，基本贴合，说明**距离加权本身贡献很小**；sqrt Zhongnan 91.890、SPARC 90.142，压低远端梯度未带来改善。
+- **RHD 其它剖面**：Zhongnan tail p2 I8 的 91.990 / 0.12563 / 0.52245 是本节 RHD 单挂里最好的 Dice；SPARC tail p1 I16 的 90.585 / 0.14210 / 0.66294 是唯一 HD 低于同格 baseline 0.68709 的 RHD 单挂臂。mean I16 两库都差。
+- **CVaR**：cvartail 四臂 Dice 全部不高于同格 baseline。rhdcvar 在 SPARC 的 90.532 / 0.14191 / 0.67198 是该项最好读数，HD 低于 baseline 0.68709，但 Dice 仅持平；Zhongnan 91.451 / 0.13509 / 0.56263 三项均不及 baseline。
+- **Boundary**：R50×Zhongnan 的 Boundary+FGR 92.329 / 0.11948 / 0.48854 是本节 HD 最低的一行，与 §14 的 FGR+RHD I2（92.350 / 0.11969 / 0.49886）同档；R50×SPARC 的 Boundary+FGR 90.776 / 0.14129 / 0.68599 是 SPARC 侧少见的 Dice 高于 baseline 的行。sched 档在 U-Net×SPARC 反而最差（88.172 / 0.18629 / 0.91831）。
+- **其它损失**：mom / bdice / farfp 六臂全部与同格 baseline 同档或更低，Zhongnan 91.755–91.830、SPARC 90.266–90.488。
+- **ROST**：六臂 best epoch 落在 2–16，Zhongnan 三档 91.682–91.801、SPARC 三档 90.421–90.547，全部与 baseline 同档。SPARC 的 fgr 与 fgr_head best ep=2，说明微调几乎没有离开初始点。
+- **门控加权**：U-Net×Zhongnan 91.738 / 0.13014 / 0.53572、U-Net×SPARC 90.430 / 0.15058 / 0.75572；对照 §14 同格 FGR+RHD I6 的 91.800 / 0.12721 / 0.51423 与 90.325 / 0.14711 / 0.70610。
+- **剂量阶梯（16-A 新增四档）**：Zhongnan 从 w=0.012 的 k64 基准 91.962 / 0.52524 起，w 0.036→0.06→0.12→0.25→0.5 依次读到 91.922 / 91.918 / 91.863 / 91.779 / 91.816，HD 同步从 0.528 抬到 0.547–0.570，**剂量越大越差、单调 degrading，权重上限应停在 k 归一那一档**。SPARC 没有单调性（0.036 的 90.421 最好，0.06 的 90.234 与 0.5 的 90.045 最差），且七档全部低于同格 baseline 90.517，两库方向不一致——RHD 的剂量窗在靠 R50 这一侧已经关死，再加大只是噪声。
+- **schedfast（linear 0→0.06，frac 0.3）**：Zhongnan 91.884 / 0.12698 / 0.53294，与同 w 的 const 档 91.918 / 0.53249 同档；SPARC 90.444 / 0.14393 / 0.66205，是本族单挂在 SPARC 上 HD 最低的一行（低于 baseline 0.68709），Dice 仍低于 baseline。渐进升权没带来新东西，只是把 SPARC 的边界拉回 baseline 附近。
+- **FGR-Cross 修复后（16-H）**：先记一个事实——这是 R50 上 Cross 第一次真正跑起来，此前四臂读数作废。Zhongnan 上 xfix-raw 的 Dice 92.238 首次站到 baseline 之上（刚过 0.5 门槛），ASSD 0.12381 也好于 baseline 0.13038，**但 HD 是 0.55921，与 baseline 0.55998 持平**：增益落在主体区域，没落在边界上。SPARC 上同臂 90.792 / 0.68361，Dice 高于 baseline 但幅度不到门槛一半，HD 只降 0.003。
+- **xfix-diff 两库方向相反**：Zhongnan 把 HD 从 0.559 压到 0.503（HD95 0.33998）、Dice 只回落 0.036；SPARC 却三项全退（90.388 / 0.14489 / 0.71104）。同一改动在一个库修边界、另一个库毁边界，属中心特异性，不能当通用改法，也不能写进主表当增益。
+- **FGR-v3（四臂已回填，2026-11-30 22:30）**：**Zhongnan 上兑现**——v3-rep 92.287 / 0.12066 / 0.51146、v3-res 92.144 / 0.12298 / 0.50580，两条都高于同格 baseline 91.734 / 0.13038 / 0.55998，也优于 FGR-Cross 的 xfix-raw（92.238 / 0.55921），rep 的 Dice 与 FGR+RHD I2 只差 0.06 而 HD 落后 0.013。**SPARC 上反向**——v3-rep 90.349 / 0.15235 / 0.72106、v3-res 90.373 / 0.15144 / 0.71564，三项都低于 baseline 90.517 / 0.14392 / 0.68709。也就是说 v3 和 v1 Cross 是同一个中心分裂模式：Zhongnan 涨、SPARC 退，差别只在幅度（v3 在 Zhongnan 的幅度已经压到 FGR+RHD 的量级）。agg 档因横向投影通道数写死为 C/2 在 DecoderCup（解码通道 256/128/64/16）上首跑即崩，已于 2026-11-30 21:40 修好（`networks/fgr.py` 的 `proj_prev` 改按上一级解码通道建核，冒烟 C13/C14 PASS），SPARC 一臂在 `rhd64_sched_fgrx_20261130.csv` 以 `-r2` 重排、Zhongnan 一臂 22:19 在跑。
+
+落盘进度（2026-11-30 22:30 清点，清单 `scripts\manifests\topk_dose_fgrv3_20261130.csv`，26 臂）：已落盘 24 臂——16-A 本次新增 9 行（SPARC-dosehi，以及 ZN/SPARC 的 schedfast、dosexhi、dosew25、dosew5；其余 topk 剖面行此前已在表内），16-H 新增 10 臂（ZN/SPARC 的 xfix-raw、xfix-diff、v3-rep、v3-res）。**未落盘 2 臂**：Zhongnan 的 v3-agg 22:19 起在跑；SPARC 的 v3-agg 首跑崩在 agg 横向投影通道数上（2026-11-30 21:24，详见勘误 4），已修复并以 `-r2` 重排进 `rhd64_sched_fgrx_20261130.csv`。**16-H 已落盘的十臂与 16-A 同协议、同快照来源，可直接并列。**
+
+勘误（影响历史判读，2026-11-30）：
+
+1. **RHD 的 max 口径旧结论作废**。`term=h` 的 `--rhd_alpha` 默认 150，而距离剖面值域只有 [0, I]（I≤6），`exp(v/150) ≈ 1 + v/150` 使 LogSumExp 数值退化为算术均值（实测相对偏差 I2 为 1.2e-3、I6 为 3.4e-3）。因此此前「max 口径已判负」不成立——那三档 term 实际都是均值型。
+2. FGR-Cross 在 R50 上从未真正运行：`networks/vit_seg_modeling.py:711` 把标志设在 VisionTransformer 上，而前向 `DecoderCup.forward:514` 读的是 decoder 自身的同名属性；并且 `FGRCross` 缺 skip 通道投影（R50 前两级 skip 512/256 对 x 256/128）。两处已于 2026-11-30 修复（冒烟 `scripts\smoke_fgr_cross_wiring.py` 9/9 PASS）。**旧 R50 cross 四臂读数不构成 Cross 证据，未纳入本表**；修复后真正跑起来的 R50 两臂（xfix-raw / xfix-diff）已回填到 16-H，U-Net 侧 cross 两臂仍待回填。
+3. `scripts\queue_fgr_v3_r50.ps1` 头部曾把 U-Net 基线误标为 R50 基线，已改正。R50 真值以 §14 为准。
+4. **FGR-v3 的 agg 档通道数写死为 C/2，在 DecoderCup 上必崩**。`networks/fgr.py` 的 `FGRCrossV3` 按 `nn.Conv2d(C//2, C, 1)` 建跨级横向投影，但 DecoderCup 的解码通道是 256/128/64/16，上一级并不等于 C/2（C=64 那一级的上一级只有 16 通道），2026-11-30 21:24 的 SPARC-v3-agg 首跑在第一个 iteration 就抛 `expected input[8,16,224,224] to have 32 channels`，30 s 退出。已改为按上一级解码通道建核（构造参数 `prev_channels`，无上一级的那一级不建核），冒烟新增 C13（single/agg 前向）与 C14（逐级入口通道 = [128,64,16,None]）均 PASS。**该臂此前没有任何有效读数**，SPARC 一臂已重排队，Zhongnan 一臂尚未开跑。
+
+## 16-I 频带支改全分辨率 lapf（2026-12-01 09:30，口径修正）
+
+**用户口径（已固化为长期要求）**：FGR / FGR-Cross 的频带支只允许过一个全分辨率 Laplacian 算子（lapf），不允许「lap 拆三槽位 + 池化回填 + Haar LL」——那是为了把小波频带凑成三通道而对齐出来的结构，没有语义收益。此前 `laplacian_split_channels` 的 hf 其实是单个 4 邻域 Laplacian 的幅值复制三份再 2× 池化、再插值回填，前向 `d0+d1+d2` 等于 3×d；同时附带一路 Haar LL 作为 lf，低频支在 FGR-Cross raw 里根本没用上（raw 时 lf 取的是 up 支）。
+
+**代码改动（只增档、不改旧档，历史快照仍可复现）**：
+
+- `networks/fgr.py`：`FGR` 与 `FGRCross` 增加 `band="split"|"lapf"`。lapf 档下 hf 走 `laplacian_full_channels`（全分辨率、零参数、不池化、无 LL），门输入由 3C 降为 2C（x、hf），输出 C 个逐通道门，改写核由 2C→C 降为 C→C，仍是零初始化 + bias 2.0 的恒等起步；`diff` 在 lapf 档下无意义（不参与）。
+- `networks/unet.py`（UNet 与 PlainUNet 两个类）、`networks/vit_seg_modeling.py`（VisionTransformer）：新增 `fgr_band` 透传。
+- `train.py`：新增 `--fgr_band {split,lapf}`（默认 split）。快照后缀分离：FGR 走 `_fgrlf`，FGR-Cross raw 走 `_fgrc..._lf`，不与历史 split 档混目录。
+- 冒烟 `scripts\test_fgr_lapf_20261201.py`：FGR/FGRCross lapf 输出形状正确、恒等起步 max|y−x|=0；UNet cross lapf 前向 224² 通过，参数 61,343,490（split 档 63,085,250，差 1.74 M 全在门与改写核）。
+
+**对照臂（清单 `scripts\manifests\fgrlf_probe_20261201.csv`，8 臂，种子 42，两库各一）**：R50 两库 × {FGR lapf、FGR-Cross raw lapf}、U-Net 两库 × {FGR lapf、FGR-Cross raw lapf}。其余协议与 §14 完全一致（a0、100 ep、best-val、bce_dice_sum）。
+
+**淘汰条件（用户给的口径）**：lapf 档若与现有 split 档读数「差不多」——按现行判据取 Dice 差 |Δ| < 0.5 且 HD 差 |Δ| < 0.1 视为等价——则把 split 实现在 `FGR`/`FGRCross` 里彻底删除，只保留 lapf 作为默认；若 lapf 明显更好，则把 split 标为废弃并在表注声明旧读数不复用；若明显更差，同样删 split 之外还需回退，届时按实测再判。
