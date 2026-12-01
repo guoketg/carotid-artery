@@ -54,7 +54,8 @@ def build_model(args):
                    ddbe_level=args.ddbe, ddbe_hf_op=args.ddbe_hf_op,
                    ddbe_nolf=bool(args.ddbe_nolf),
                    fgr=bool(args.fgr), fgr_mode=args.fgr_mode,
-                   fgr_pos=args.fgr_pos, couple=bool(args.couple),
+                   fgr_pos=args.fgr_pos, fgr_band=args.fgr_band,
+                   couple=bool(args.couple),
                    fgr_cross=bool(args.fgr_cross), fgr_cross_diff=bool(args.fgr_cross_diff),
                    dec_wrmm=args.dec_wrmm, dec_wrmm_op=args.dec_wrmm_op,
                    dec_wrmm_mlkm=args.dec_wrmm_mlkm,
@@ -72,7 +73,7 @@ def build_model(args):
                        bdfr_wave_op=args.bdfr_wave_op,
                        bdfr_nolf=bool(args.bdfr_nolf),
                        fgr=bool(args.fgr), fgr_mode=args.fgr_mode,
-                       fgr_pos=args.fgr_pos,
+                       fgr_pos=args.fgr_pos, fgr_band=args.fgr_band,
                        fgr_cross=bool(args.fgr_cross), fgr_cross_diff=bool(args.fgr_cross_diff),
                        dec_wrmm=args.dec_wrmm, dec_wrmm_op=args.dec_wrmm_op,
                        dec_wrmm_mlkm=args.dec_wrmm_mlkm,
@@ -108,6 +109,8 @@ def main():
     p.add_argument('--fgr', type=int, default=0, help='FGR 频门改写（解码器四级，a0 的 fgr 快照均为此档）')
     p.add_argument('--fgr_mode', default='whole', choices=['whole', 'band'])
     p.add_argument('--fgr_pos', default='dec', choices=['dec', 'enc', 'skip'])
+    p.add_argument('--fgr_band', default='lapf', choices=['lapf', 'split'],
+                   help='FGR 频带档；历史 split 快照需显式 --fgr_band split')
     p.add_argument('--couple', type=int, default=0,
                    help='FGR 编码器门回注 DDBE（仅 --arch unet + --ddbe 4 + --fgr_pos enc）')
     p.add_argument('--bn_adapt', type=int, default=0,

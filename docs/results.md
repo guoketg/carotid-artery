@@ -876,3 +876,33 @@ mom = `--loss mom --mom_w 1.0`；bdice = `--loss bdice --bdice_w 0.5 --bdice_tau
 **对照臂（清单 `scripts\manifests\fgrlf_probe_20261201.csv`，8 臂，种子 42，两库各一）**：R50 两库 × {FGR lapf、FGR-Cross raw lapf}、U-Net 两库 × {FGR lapf、FGR-Cross raw lapf}。其余协议与 §14 完全一致（a0、100 ep、best-val、bce_dice_sum）。
 
 **淘汰条件（用户给的口径）**：lapf 档若与现有 split 档读数「差不多」——按现行判据取 Dice 差 |Δ| < 0.5 且 HD 差 |Δ| < 0.1 视为等价——则把 split 实现在 `FGR`/`FGRCross` 里彻底删除，只保留 lapf 作为默认；若 lapf 明显更好，则把 split 标为废弃并在表注声明旧读数不复用；若明显更差，同样删 split 之外还需回退，届时按实测再判。
+
+## 17. FGR-Cross split 复跑（2026-12-01，a0 / seed 42 / 官方划分）
+
+清单 `scripts\manifests\fgrc_split_p0_20261201.csv`、队列 `scripts\run_fgrc_split_p0.ps1`，11:48–13:21 串行四臂、全部 exit 0。目的：把 FGR-Cross split 档在恢复后的代码上重跑，钉死它相对同格 baseline 的增益，并复核计划 §1.1 的历史读数；本表同时是 §16-I lapf 淘汰判定的 split 侧对照。臂配置统一 `--fgr 1 --fgr_pos dec --fgr_mode whole --fgr_cross 1 --fgr_band split`（raw，不加 diff），快照后缀 `_fgrcsp`。协议与 §14 完全一致：`--list_dir ./lists/lists_official`（SPARC 测试 160 / Zhongnan 测试 191）、`--recipe a0`（AdamW lr 1e-4 / wd 0.01 / cosine→1e-6 / clip 1.0 / BCE+Dice 各 1.0 / 100 ep / bs8 ga1 / best-val 选模）、seed 42 单 seed。Δ 列参照同表同数据集 baseline（同 seed 42、单 seed），不跨格继承。
+
+表 17-A｜骨干 U-Net（`--arch unet --unet_style plain --unet_base 64`，28.95 M，from scratch）
+
+| 数据集 | 臂 | Dice | ASSD | HD | \|ΔArea\| | ΔDice | ΔHD | best ep |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| SPARC | baseline | 88.831 | 0.17515 | 0.8494 | 3.02 | — | — | — |
+| SPARC | FGR-Cross split（raw） | 90.32 | 0.149 | 0.77 | 2.0 | +1.49 | −0.079 | 88 |
+| Zhongnan | baseline | 90.472 | 0.15387 | 0.7223 | 1.88 | — | — | — |
+| Zhongnan | FGR-Cross split（raw） | 91.55 | 0.132 | 0.56 | 1.5 | +1.08 | −0.162 | 43 |
+
+表 17-B｜骨干 ResNet-50（ImageNet21k 预训练，`--arch baseline --vit_layers 0`）+ DecoderCup
+
+| 数据集 | 臂 | Dice | ASSD | HD | \|ΔArea\| | ΔDice | ΔHD | best ep |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| SPARC | baseline | 90.517 | 0.14392 | 0.6871 | 1.80 | — | — | — |
+| SPARC | FGR-Cross split（raw） | 90.73 | 0.143 | 0.72 | 1.9 | +0.21 | +0.03 | 53 |
+| Zhongnan | baseline | 91.734 | 0.13038 | 0.5600 | 1.44 | — | — | — |
+| Zhongnan | FGR-Cross split（raw） | 92.35 | 0.120 | 0.52 | 1.4 | +0.62 | −0.040 | 75 |
+
+读法（2026-12-01）：
+
+- **Dice 侧复现成立**：对计划 §1.1 的历史 split 读数，U-Net×SPARC 90.286→90.32、U-Net×Zhongnan 91.735→91.55、R50×SPARC 90.792→90.73、R50×Zhongnan 92.238→92.35，四格差都在 ±0.19 内。
+- **HD 侧没有复现**：同样四格的历史 HD 为 0.733 / 0.559 / 0.684 / 0.559，本次为 0.77 / 0.56 / 0.72 / 0.52，只有 R50×Zhongnan 变好（−0.039），其余三格高 0.001–0.037。
+- **门槛判定（ΔDice ≥ +0.5 且 ΔHD ≤ −0.1）**：U-Net×Zhongnan 双过线；U-Net×SPARC Dice 过、HD −0.079 差 0.021 未过；R50×Zhongnan Dice 过（+0.62）、HD −0.040 未过；R50×SPARC 双不过。**四格仅一格双过线**，split 的增益主要落在 Dice/ASSD，HD 轴上没有普遍兑现。
+- **与 lapf 的关系**：§16-I 的 lapf 探测臂读数尚未回填，本表只给 split 档自身绝对值，不构成 lapf 与 split 的优劣结论；待其回填后按 §16-I 淘汰条件（|ΔDice|<0.5 且 |ΔHD|<0.1 视为等价）判去留。
+- 单 seed 筛选，不构成"稳"的结论；多 seed 未排。

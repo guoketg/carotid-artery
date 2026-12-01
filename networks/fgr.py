@@ -194,9 +194,7 @@ class FGRCross(nn.Module):
             # split 档（历史口径）：hf 来自 skip 的池化 Laplacian（3× 平滑副本），
             # lf 来自解码上采样支的 Haar LL；diff 时各减公共部分。
             hf_s, ll_s = self._split_bands(src)
-            hf_x, _ = self._split_bands(x)
-            lf_src = x if up is None else up
-            ll_up = laplacian_split_channels(lf_src)[0]
+            hf_x, ll_x = self._split_bands(x)
             if self.sk_c != self.C:
                 if hf_s.shape[1] != self.sk_c:
                     raise RuntimeError(
@@ -205,12 +203,14 @@ class FGRCross(nn.Module):
                 hf_s = self.proj_s(hf_s)
                 ll_s = self.proj_s(ll_s)
             hf_s, hf_x = at(hf_s, x), at(hf_x, x)
-            ll_up, ll_s = at(ll_up, x), at(ll_s, x)
+            ll_x, ll_s = at(ll_x, x), at(ll_s, x)
+            # 旧 Cross split 的 lf 取解码支自身（x），不是上采样支；
+            # 这样 gate 输入恒为 3C，与历史 checkpoint 的 gate 形状一致。
             if self.diff:
                 hf = F.relu(hf_s - hf_x)
-                lf = ll_up - ll_s
+                lf = ll_x - ll_s
             else:
-                hf, lf = hf_s, ll_up
+                hf, lf = hf_s, ll_x
             z = (torch.cat([x, hf, lf], dim=1) * self.dct_base.unsqueeze(0)).sum(dim=(2, 3))
             w = torch.sigmoid(self.gate(z)).unsqueeze(-1).unsqueeze(-1)
             return x + self.fuse(w * torch.cat([hf, lf], dim=1))
