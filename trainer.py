@@ -661,7 +661,8 @@ def trainer_synapse(args, model, snapshot_path):
                                      topk_tau=float(getattr(args, 'rhd_topk_tau', 0.5)),
                                      topk_scale=float(getattr(args, 'rhd_topk_scale', 16.0)),
                                      topk_shape=str(getattr(args, 'rhd_topk_shape', 'linear')),
-                                     topk_cap=float(getattr(args, 'rhd_topk_cap', 32.0)))
+                                     topk_cap=float(getattr(args, 'rhd_topk_cap', 32.0)),
+                                     spacing_yx=float(getattr(args, 'rhd_spacing_yx', 1.0)))
             seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_rhd.detach())
             return (l_main + rhd_state['w'] * l_rhd), l_ce
         seg_loss.parts = None

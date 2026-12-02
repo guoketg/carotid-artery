@@ -1005,3 +1005,70 @@ mom = `--loss mom --mom_w 1.0`；bdice = `--loss bdice --bdice_w 0.5 --bdice_tau
 - **CBAM 的独立增益为零**：+0.109 M 的纯通道+空间注意力在四级解码输出上，两库都在 ±0.16 内、HD 无改善。这与 §5 的结论一致（SE/CBAM 类通道定标在强基线上无边界感、无增益），也说明 DDBE 若有过线读数不能归给末尾 CBAM。
 - **与已过线模块的位置对比**：同宿主同协议下，FGR-Cross split（§17-B）是 SPARC +0.21 / +0.034、ZN +0.61 / −0.037，两库均优于本批两个文献模块；split 是 R50 上唯一方向为正且可归因的频率融合形态。
 - 单 seed、单划分，筛选读数；多 seed 未排。**结论：R50+DecoderCup 上文献融合/注意力模块（FreqDINO FGBR、CBAM）均无有效增益，该轴封口。**
+
+## 20. split 之上叠加 ABL（主动边界损失）（2026-12-02，R50 a0 / seed 42）
+
+清单 `scripts\manifests\abl_split_a0_20261202.csv`（两臂，SPARC 10:50:01–11:08:42、Zhongnan 11:09:12–11:33:43，supervisor PID 12756，全部 exit 0）。宿主 `--arch baseline --vit_layers 0`（ImageNet21k R50 + DecoderCup），在 FGR-Cross split 上叠加 ABL：`--abl 1 --abl_w 0.2 --abl_warmup 10 --abl_thr 0.1`，8 方向头 +4,936 参数；其余同 §17-B（`--recipe a0`、seed 42、bs8 ga1、100 ep、best-val 选模）。**判定按用户口径以同格 split 为基准**，门槛仍是 ΔDice ≥ +0.5 且 ΔHD ≤ −0.1。
+
+表 20-A｜数据集 SPARC（测试 160 例；R50 A0 基线 90.517 / 0.14392 / 0.6871 / 1.80）
+
+| 臂 | Dice | ASSD | HD | \|ΔArea\| | ΔDice（对基线） | ΔHD（对基线） | 对 split ΔDice/ΔHD | best ep | 用时 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| baseline（R50 A0） | 90.517 | 0.14392 | 0.6871 | 1.80 | — | — | — | — | — |
+| split（§17-B 同代码） | 90.729±3.63 | 0.143±0.089 | 0.721±0.681 | 1.94 | +0.21 | +0.034 | — | 53 | — |
+| split + ABL | 90.416±3.77 | 0.147±0.075 | 0.736±0.636 | 2.1 | −0.10 | +0.049 | −0.31 / +0.015 | 42 | 18 min |
+
+表 20-B｜数据集 Zhongnan（测试 191 例；R50 A0 基线 91.734 / 0.13038 / 0.5600 / 1.44）
+
+| 臂 | Dice | ASSD | HD | \|ΔArea\| | ΔDice（对基线） | ΔHD（对基线） | 对 split ΔDice/ΔHD | best ep | 用时 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| baseline（R50 A0） | 91.734 | 0.13038 | 0.5600 | 1.44 | — | — | — | — | — |
+| split（§17-B 同代码） | 92.346±3.17 | 0.120±0.054 | 0.523±0.446 | 1.38 | +0.61 | −0.037 | — | 75 | — |
+| split + ABL | 92.259±3.35 | 0.122±0.059 | 0.506±0.318 | 1.4 | +0.53 | −0.054 | −0.09 / −0.017 | 44 | 24 min |
+
+读法（2026-12-02）：
+
+- **对 split 本身（归因）**：SPARC −0.31 / +0.015、ZN −0.09 / −0.017，两库都不过双门槛。SPARC 的 Dice 差 0.31 刚好在噪声带边缘且方向为负，ZN 基本持平；**ABL 在 split 之上没有可归因的正增量**。
+- **对 A0 基线**：SPARC −0.10 / +0.049；ZN +0.53 / −0.054（Dice 过、HD 差 0.046 未过）。与 §18-C/D 的结论一致：R50 上 split 之上的损失轴在 ABL 继续没有增量。
+- **机制侧**：ABL 只在约 6k–9k 个预测边界像素上施加 0.2 权重的方向 CE，主监督仍是 BCE+Dice；ASSD 与 HD 基本不动，说明方向项没有改变边界误差的距离结构。
+- 单 seed、单划分，筛选读数；按门槛未过，不排多 seed。**结论：R50+DecoderCup 上 split+ABL 无有效增益，ABL 轴封口。**
+
+## 21. AADL：间距感知 RHD top-k（2026-12-02，R50 a0 / seed 42）
+
+清单 `scripts\manifests\aadl_split_20261202.csv`，原计划四臂 = {SPARC,Zhongnan} × {像素口径 1.0, AADL 0.665}；SPARC 两臂完成，ZN 两臂跑到 31/100 时按用户决定停止。宿主同 §17-B 的 FGR-Cross split（`--arch baseline --vit_layers 0 --fgr 1 --fgr_pos dec --fgr_mode whole --fgr_cross 1 --fgr_band split`，`--recipe a0`、seed 42、bs8 ga1、100 ep、best-val）；损失为 `--loss rhd --rhd_base bce_dice_sum --rhd_term sym --rhd_profile topk --rhd_topk 64 --rhd_topk_scale 16 --rhd_w 0.036 --rhd_sched linear --rhd_w0 0 --rhd_w1 0.036 --rhd_ramp_start 0 --rhd_ramp_frac 0.3`，AADL 臂仅多 `--rhd_spacing_yx 0.665`。
+
+诊断依据：原始 NIfTI 像素为正方形（SPARC 0.065、ZN 0.067 mm），resize 到 224 后纵向/横向等效间距比中位 **0.665**（两库 p5–p95 均 0.661–0.667）；实现为 `distance_transform_edt(..., sampling=(0.665,1.0))`，其余 top-k 逻辑不变。
+
+表 21-A｜数据集 SPARC（测试 160 例；split 同格 90.729 / 0.143 / 0.721）
+
+| 臂 | Dice | ASSD | HD | 对 split ΔDice/ΔHD | 对像素对照 ΔDice/ΔASSD/ΔHD | 用时 |
+| --- | --- | --- | --- | --- | --- | --- |
+| split（§17-B 同格） | 90.729±3.63 | 0.143±0.089 | 0.721±0.681 | — | — | — |
+| split + RHD topk（像素对照，1.0） | 90.808±3.49 | 0.1407 | 0.6860 | +0.08 / −0.035 | — | 20 min |
+| split + AADL（0.665） | 90.758±3.52 | 0.1415 | 0.6752 | +0.03 / −0.046 | −0.05 / +0.0008 / −0.011 | 20.5 min |
+
+读法（2026-12-02）：
+
+- **归因看 AADL vs 像素对照**：ΔDice −0.05、ΔASSD +0.0008、ΔHD −0.011；HD 的 0.011 远小于标准误（约 0.05），没有可归因的正增量。
+- 像素对照本身相对 split 为 −0.035 HD，也在噪声带内；AADL 相对 split 的 −0.046 主要来自 top-k 损失，而不是 mm 间距。
+- 机理侧：0.665 的各向异性是真实的，但 top-k 的固定分母归一化与误差分布让纵向重加权的效果很小；HD 误差并非主要沿单一轴分布。
+- ZN 两臂未完成，SPARC 单库已证伪。**结论：R50+DecoderCup 上 AADL 无有效增益，间距几何轴封口；下一步转 CAHL（连通域）或 OTBL（边界点集 OT）。**
+
+## 22. HD 误差结构诊断（2026-12-02，指标级）
+
+基于 §21 的 `rhdsp1` 像素对照 `metrics.csv`（SPARC 测试 160 例，逐病例）：
+
+| 统计 | 值 |
+| --- | --- |
+| HD mean / median / p90 / max | 0.686 / 0.534 / 1.072 / 5.200 |
+| HD95 mean / median | 0.428 / 0.331 |
+| HD/HD95 median / p90 | 1.50 / 2.35 |
+| HD/HD95 > 2 / > 3 的病例比例 | 21.9% / 2.5% |
+| 最大 10% 病例对 ΣHD 的贡献 | 29.4%（均匀分布为 10%） |
+| corr(HD, ASSD) / corr(HD, 1−Dice) | **0.857** / 0.494 |
+
+读法：
+
+- **HD 与 ASSD 强相关（0.857）**：当前 HD 误差更像“边界整体偏移”而不是“一个远离主体的孤立岛”。若孤立岛主导，HD 会高而 ASSD 低，相关性会明显变弱。
+- **尾部存在但不极端**：最大 10% 病例贡献 29.4% 的 ΣHD，HD/HD95 中位 1.5；说明有尾部，但不是单一病例/单一岛把均值拉爆。
+- 因此 **OTBL（边界点集最优传输）优先于 CAHL（连通域）**；CAHL 只在“far-FP 岛主导”时才有明确目标。指标级诊断不能替代像素级 far-FP vs miss 分解，若要最终确认，需要保存预测掩码再做一次。

@@ -195,7 +195,7 @@ def positive_distance_map_2d(x, iters=2):
     return total
 
 
-def _edt_to_foreground(mask_bool, empty_value=0.0):
+def _edt_to_foreground(mask_bool, empty_value=0.0, spacing=(1.0, 1.0)):
     """到前景的精确欧氏距离（前景内为 0），(B,H,W) bool → (B,H,W) float32。
 
     与 `_signed_distance` 的区别：后者是「到边界的距离」（内部也有正值），
@@ -211,12 +211,12 @@ def _edt_to_foreground(mask_bool, empty_value=0.0):
     out = np.full(mask_bool.shape, float(empty_value), dtype=np.float32)
     for i, m in enumerate(mask_bool):
         if m.any():
-            out[i] = ndi.distance_transform_edt(~m).astype(np.float32)
+            out[i] = ndi.distance_transform_edt(~m, sampling=spacing).astype(np.float32)
     return out
 
 
 def _rhd_topk(prob, gt, term='sym', k=64, tau=0.5, scale=16.0, eps=1e-6,
-              shape='linear', cap=32.0):
+              shape='linear', cap=32.0, spacing_yx=1.0):
     """RHD 的 top-k 剖面（2026-11-30）：漏检侧与错检侧**各自**取最远 k 个像素。
 
     与 mean / tail 三个剖面的根本差别是**分母**：
@@ -250,14 +250,20 @@ def _rhd_topk(prob, gt, term='sym', k=64, tau=0.5, scale=16.0, eps=1e-6,
     b, _, h, w = prob.shape
     hard = (prob[:, 0] > tau).detach()
     gtb = gt[:, 0] > 0
-    far_fill = float(max(h, w))
+    # AADL（2026-12-02）：224 网格的纵向/横向物理间距比 sy/sx。
+    # 原始像素是正方形，resize 到 224 后纵向 1 px 只代表 0.665 倍横向物理距离；
+    # spacing=(sy/sx, 1.0) 让 EDT 按 mm 比例计距，与 HD/ASSD 的评价口径对齐。
+    spacing = (float(spacing_yx), 1.0)
+    far_fill = float(max(h * float(spacing_yx), w))
 
     with torch.no_grad():
         d_gt = torch.from_numpy(
-            _edt_to_foreground(gtb.detach().cpu().numpy().astype(bool))
+            _edt_to_foreground(gtb.detach().cpu().numpy().astype(bool),
+                               spacing=spacing)
         ).to(prob.device)
         d_pred = torch.from_numpy(
-            _edt_to_foreground(hard.cpu().numpy().astype(bool), empty_value=far_fill)
+            _edt_to_foreground(hard.cpu().numpy().astype(bool),
+                               empty_value=far_fill, spacing=spacing)
         ).to(prob.device)
         fp_mask = hard & (~gtb)
         fn_mask = gtb & (~hard)
@@ -299,7 +305,7 @@ def _rhd_topk(prob, gt, term='sym', k=64, tau=0.5, scale=16.0, eps=1e-6,
 def regional_hd_loss(logits, label, term='sym', iters=6, alpha=150.0, eps=1e-6,
                      gate_map=None, gate_gamma=0.0, profile='mean', p=4.0,
                      topk=64, topk_tau=0.5, topk_scale=16.0,
-                     topk_shape='linear', topk_cap=32.0):
+                     topk_shape='linear', topk_cap=32.0, spacing_yx=1.0):
     """区域 Hausdorff 距离损失（#82，Guzzi et al., MLMI 2025）的 2D 实现。
 
     fp = <d+(G)>_{y}  ：预测前景里、离 GT 前景多远（extra 侧）
@@ -339,7 +345,8 @@ def regional_hd_loss(logits, label, term='sym', iters=6, alpha=150.0, eps=1e-6,
     if profile == 'topk':
         return _rhd_topk(prob, gt, term=term, k=int(topk), tau=float(topk_tau),
                          scale=float(topk_scale), eps=eps,
-                         shape=str(topk_shape), cap=float(topk_cap))
+                         shape=str(topk_shape), cap=float(topk_cap),
+                         spacing_yx=float(spacing_yx))
 
     with torch.no_grad():
         dm_gt = positive_distance_map_2d(gt, iters)

@@ -298,6 +298,10 @@ parser.add_argument('--rhd_topk_shape', type=str, default='linear',
                          '用于把「选谁」与「罚多重」两个机制拆开归因）')
 parser.add_argument('--rhd_topk_cap', type=float, default=32.0,
                     help='--rhd_topk_shape cap 的距离上限（px）')
+parser.add_argument('--rhd_spacing_yx', type=float, default=1.0,
+                    help='AADL（2026-12-02）：224 网格纵向/横向物理间距比 sy/sx，'
+                         '只在 --rhd_profile topk 下生效；1.0 = 旧像素口径，'
+                         '本数据诊断中位 0.665（原始像素正方形，resize 后纵向被压缩）')
 parser.add_argument('--rhd_sched', type=str, default='const',
                     choices=['const', 'linear', 'cosine'],
                     help='rhd 项权重的时程（复用 boundary 的同一套曲线）：'
@@ -867,6 +871,11 @@ if getattr(args, 'rhd_sched', 'const') != 'const':
 if (getattr(args, 'rhd_topk_shape', 'linear') != 'linear'
         and getattr(args, 'rhd_profile', 'mean') != 'topk'):
     parser.error('--rhd_topk_shape 只在 --loss rhd --rhd_profile topk 下生效')
+if abs(float(getattr(args, 'rhd_spacing_yx', 1.0)) - 1.0) > 1e-9:
+    if args.loss != 'rhd' or getattr(args, 'rhd_profile', 'mean') != 'topk':
+        parser.error('--rhd_spacing_yx 只在 --loss rhd --rhd_profile topk 下生效')
+    if float(args.rhd_spacing_yx) <= 0:
+        parser.error('--rhd_spacing_yx 必须 > 0')
 if args.loss != 'rhd' and args.rhd_base != 'ce_dice':
     parser.error('--rhd_base 只在 --loss rhd 下生效，请同时给 --loss rhd')
 if ((getattr(args, 'cbw_lambda', 3.0) != 3.0 or getattr(args, 'cbw_radius', 2) != 2)
