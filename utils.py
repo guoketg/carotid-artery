@@ -838,3 +838,104 @@ def open_summary_writer(log_dir):
     logging.warning('[tb] 本轮不写张量板，训练继续')
     return _NullWriter()
 
+
+# ---------------------------------------------------------------- ABL
+# Active Boundary Loss（Wang et al., AAAI 2022, arXiv 2102.02696）：
+# 每轮从当前预测里检测边界像素，并在 8 邻域里用 GT 边界距离图给每个边界像素
+# 指定一个"往 GT 移动一步"的方向类别，用交叉熵监督方向头。与静态的
+# Boundary Loss（距离图加权）区别在于监督目标随预测边界逐轮变化。
+_ABL_OFFSETS = ((-1, 0), (1, 0), (0, -1), (0, 1),
+                (-1, -1), (-1, 1), (1, -1), (1, 1))
+
+
+def _shift2d(x, dy, dx, fill=0.0):
+    """把 x (B,C,H,W) 平移 (dy,dx)，越界填 fill。"""
+    b, c, h, w = x.shape
+    out = x.new_full((b, c, h, w), fill)
+    ys0, ys1 = max(0, -dy), h - max(0, dy)
+    yd0, yd1 = max(0, dy), h - max(0, -dy)
+    xs0, xs1 = max(0, -dx), w - max(0, dx)
+    xd0, xd1 = max(0, dx), w - max(0, -dx)
+    if ys0 < ys1 and xs0 < xs1:
+        out[:, :, yd0:yd1, xd0:xd1] = x[:, :, ys0:ys1, xs0:xs1]
+    return out
+
+
+def gt_boundary_distance(label):
+    """GT 边界距离图 D^g：每个像素到最近 GT 边界像素的欧氏距离（像素单位）。
+
+    label: (B,H,W) 或 (B,1,H,W)，0/1。返回 float32 (B,H,W)。
+    全空 GT 的样本返回全 0，由调用方用前景掩码剔除。
+    """
+    from scipy import ndimage as ndi
+    m = (label.detach().cpu().numpy() > 0)
+    if m.ndim == 4:
+        m = m[:, 0]
+    out = np.zeros(m.shape, dtype=np.float32)
+    for i in range(m.shape[0]):
+        if not m[i].any():
+            continue
+        er = ndi.binary_erosion(m[i], structure=np.ones((3, 3), bool), border_value=0)
+        bd = m[i] & ~er
+        if not bd.any():
+            continue
+        out[i] = ndi.distance_transform_edt(~bd).astype(np.float32)
+    return torch.from_numpy(out)
+
+
+def abl_predict_targets(logits, label, thr=0.1):
+    """ABL 的边界选择与方向标签（拆出来供调试/冒烟核对）。
+
+    返回 (sel, target, dg)：sel (B,H,W) bool = 需要监督的预测边界像素；
+    target (B,H,W) long ∈ [0,7] = 8 邻域里使 GT 边界距离最小的方向；
+    dg (B,H,W) = GT 边界距离图。方向类序与 _ABL_OFFSETS 一致：
+    0 上 / 1 下 / 2 左 / 3 右 / 4 左上 / 5 右上 / 6 左下 / 7 右下。
+    """
+    if label.dim() == 4:
+        label = label[:, 0]
+    if logits.shape[1] != 2:
+        raise ValueError('ABL 需要 2 类 logits，实际 %s' % (tuple(logits.shape),))
+    device = logits.device
+    p = torch.softmax(logits, dim=1)
+    logp = torch.log(p + 1e-6)
+
+    # 预测边界：4 邻域 KL(p_i || p_j) 的最大值超过阈值（论文 Eq.1 的硬判决）。
+    # 用 replicate padding，避免图像边缘被零填充误判成边界。
+    h, w = p.shape[-2:]
+    pp = F.pad(p, (1, 1, 1, 1), mode='replicate')
+    kl_max = torch.zeros_like(p[:, :1])
+    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        pj = pp[:, :, 1 + dy:1 + dy + h, 1 + dx:1 + dx + w]
+        kl = (p * (logp - torch.log(pj + 1e-6))).sum(1, keepdim=True)
+        kl_max = torch.maximum(kl_max, kl)
+    pdb = kl_max[:, 0] > float(thr)
+
+    dg = gt_boundary_distance(label).to(device=device, dtype=logits.dtype)
+    # 邻居采样：class j 取 dg[p + Δ_j]，因此把 dg 反向平移 (−Δ) 后对齐到 p
+    cand = torch.stack([_shift2d(dg.unsqueeze(1), -dy, -dx, fill=1e6)[:, 0]
+                        for dy, dx in _ABL_OFFSETS], dim=1)   # (B,8,H,W)
+    best_d, target = cand.min(dim=1)                          # (B,H,W), (B,H,W)
+    valid = best_d < dg - 1e-6
+    has_fg = (label > 0).flatten(1).any(dim=1)                # (B,)
+    sel = pdb & valid & has_fg[:, None, None]
+    return sel, target, dg
+
+
+def active_boundary_loss(logits, dir_logits, label, thr=0.1):
+    """ABL 方向项：只在当前预测边界像素上监督 8 类邻域移动方向。
+
+    logits: (B,2,H,W) 分割 logits；dir_logits: (B,8,H,W)；label: (B,H,W)/(B,1,H,W)。
+    返回 (loss, 边界像素数, 涉及样本数)；无可用边界像素时 loss 为 0 且保留计算图。
+    """
+    if dir_logits.shape[1] != 8:
+        raise ValueError('ABL 需要 8 方向 logits，实际 %s' % (tuple(dir_logits.shape),))
+    sel, target, _ = abl_predict_targets(logits, label, thr=thr)
+    n_pix = int(sel.sum().item())
+    if n_pix == 0:
+        return dir_logits.sum() * 0.0, 0, 0
+    d_flat = dir_logits.permute(0, 2, 3, 1).reshape(-1, 8)[sel.reshape(-1)]
+    t_flat = target.reshape(-1)[sel.reshape(-1)]
+    loss = F.cross_entropy(d_flat, t_flat)
+    n_smp = int(sel.flatten(1).any(dim=1).sum().item())
+    return loss, n_pix, n_smp
+

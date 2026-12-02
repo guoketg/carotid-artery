@@ -528,6 +528,16 @@ parser.add_argument('--ds', type=int, default=0,
                     help='多尺度深监督：解码 56²/112² 两级各挂一个 1×1 分类头，损失权重 0.15/0.3'
                          '（浅层更大），推理只取主输出、零推理开销。支持 --arch baseline（标准'
                          ' DecoderCup，不含 --bdfr_v2）与 --arch unet。')
+parser.add_argument('--abl', type=int, default=0,
+                    help='Active Boundary Loss（AAAI 2022）：训练时在解码器 224² 输出上挂 8 方向'
+                         '头，只在当前预测边界像素上监督"往 GT 边界移动一步"的方向。'
+                         '只接 --arch baseline（标准 DecoderCup），推理不参与。')
+parser.add_argument('--abl_w', type=float, default=0.2,
+                    help='ABL 方向项权重（方向 CE 初始约 ln8≈2.08，0.2 即主损失的 ~9%%）')
+parser.add_argument('--abl_warmup', type=int, default=10,
+                    help='ABL 线性预热轮数：前 N 轮权重从 0 升到 --abl_w（预测边界早期不可靠）')
+parser.add_argument('--abl_thr', type=float, default=0.1,
+                    help='预测边界判据：4 邻域 max KL 超过该阈值才计入方向监督')
 parser.add_argument('--cons_w', type=float, default=0.0,
                     help='斑点扰动一致性权重（0 = 关闭）：同一图像两种斑点实现下前景预测的'
                          ' 1−Dice；第二视角同时各自照旧算 0.5CE+0.5Dice。前 --cons_warmup 轮'
@@ -777,6 +787,12 @@ if args.ds and args.bdfr_v2:
     parser.error('--ds 只接标准 DecoderCup，--bdfr_v2 1 的解码器没有中间级辅助头')
 if args.ds and args.fds:
     parser.error('--ds 与 --fds 都是深监督、只是级数与权重不同，不能同开')
+if args.abl and args.arch != 'baseline':
+    parser.error('--abl 只接 --arch baseline（标准 DecoderCup）')
+if args.abl and args.bdfr_v2:
+    parser.error('--abl 只接标准 DecoderCup，--bdfr_v2 1 的解码器未接方向头')
+if args.abl and (args.abl_w < 0 or args.abl_warmup < 0 or args.abl_thr <= 0):
+    parser.error('--abl_w/--abl_warmup 必须 >= 0，--abl_thr 必须 > 0')
 if args.cons_w < 0:
     parser.error('--cons_w 必须 >= 0')
 if getattr(args, 'bl_base', 'ce_dice') != 'ce_dice' and args.loss != 'boundary':
@@ -1300,6 +1316,11 @@ if __name__ == "__main__":
         if args.ds:
             # 多尺度深监督单独分目录（逐级叠加臂靠后缀区分）
             snapshot_path += '_ds'
+        if args.abl:
+            # ABL 单独分目录；非默认超参进名字，避免扫参互相覆盖
+            snapshot_path += '_abl'
+            if args.abl_w != 0.2 or args.abl_warmup != 10 or args.abl_thr != 0.1:
+                snapshot_path += 'w%g_u%d_t%g' % (args.abl_w, args.abl_warmup, args.abl_thr)
         if args.dec_wrmm:
             # 解码器 WRMM 单独分目录；档位与算子替换各自进名字，避免互相覆盖
             snapshot_path += '_dwrmm%d' % args.dec_wrmm
@@ -1456,7 +1477,7 @@ if __name__ == "__main__":
                       cbam=args.cbam,
                       head_hr=bool(args.head_hr),
                       sdf=args.sdf, sdf_tau=args.sdf_tau,
-                      ds=bool(args.ds),
+                      ds=bool(args.ds), abl=bool(args.abl),
                       dec_wrmm=args.dec_wrmm, dec_wrmm_op=args.dec_wrmm_op,
                    dec_wrmm_mlkm=args.dec_wrmm_mlkm, dec_wrmm_nolf=args.dec_wrmm_nolf).cuda()
     if args.arch != 'ccfr' and not args.no_pretrain:

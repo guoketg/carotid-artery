@@ -24,6 +24,7 @@ from .vit_seg_modeling_resnet_skip import ResNetV2
 from .ddbe import DDBE, CBAMResidual
 from .bdfr_v2 import DDBEv2
 from .sdf import SDFHead
+from .abl import ABLHead
 
 
 logger = logging.getLogger(__name__)
@@ -577,7 +578,7 @@ class VisionTransformer(nn.Module):
                  fgr_v3=False, fgr_ctx="single", fgr_gate_m=True, fgr_residual=False,
                  brp=False, brp_levels="1,2", brp_gate=False, brp_control=False,
                  fd_mfea=False, fd_fgbr=False, cbam=0, head_hr=False,
-                 sdf="none", sdf_tau=12.0, ds=False,
+                 sdf="none", sdf_tau=12.0, ds=False, abl=False,
                  dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0, dec_wrmm_nolf=0):
         super(VisionTransformer, self).__init__()
         self.num_classes = num_classes
@@ -747,6 +748,11 @@ class VisionTransformer(nn.Module):
                 'h56': nn.Conv2d(dc[1], config['n_classes'], 1),
                 'h112': nn.Conv2d(dc[2], config['n_classes'], 1),
             })
+        # ABL 方向头（2026-12-02）：只训练用，挂在主解码器输出（224²）上；
+        # 最后创建（RNG 对齐），推理不参与、不改变主输出。
+        self.abl_head = None
+        if abl:
+            self.abl_head = ABLHead(config['decoder_channels'][-1])
         # 解码器 WRMM（2026-11-20）：把 unet_wmren 编码器的 WRDM 镜像搬到 DecoderCup，
         # stride=1 同级精炼，挂在每个解码级（28²/256 → 56²/128 → 112²/64 → 224²/16）
         # 的 DBB 之后（与 fem_dec / fgr_all 同一位置、同一顺序）。最后创建（RNG 对齐）。
@@ -791,12 +797,17 @@ class VisionTransformer(nn.Module):
                 # 事件位置是连续的，不存在 argmax 的整像素量化。
                 logits = torch.cat([-self.sdf_sharp * sdf,
                                     self.sdf_sharp * sdf], dim=1)
-        if sdf is not None or ds_aux is not None:
+        abl_dir = None
+        if self.abl_head is not None:
+            abl_dir = self.abl_head(x)
+        if sdf is not None or ds_aux is not None or abl_dir is not None:
             out = {"out": logits}
             if sdf is not None:
                 out["sdf"] = sdf
             if ds_aux is not None:
                 out["aux"] = ds_aux
+            if abl_dir is not None:
+                out["abl"] = abl_dir
             return out
         return logits
 

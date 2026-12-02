@@ -16,7 +16,7 @@ from tensorboardX import SummaryWriter
 from torch.nn.modules.loss import CrossEntropyLoss
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from utils import DiceLoss, open_summary_writer, makedirs_long
+from utils import DiceLoss, open_summary_writer, makedirs_long, active_boundary_loss
 from torchvision import transforms
 from metrics_carotid import original_grid_pair
 
@@ -831,6 +831,16 @@ def trainer_synapse(args, model, snapshot_path):
         'off': bool(getattr(args, 'cons_off', 0)),
         'l_cons': None,
     }
+    # ABL（--abl 1）：方向头只在训练时算，权重前 --abl_warmup 轮线性升到 --abl_w
+    abl_state = {
+        'on': int(getattr(args, 'abl', 0)) > 0,
+        'w': float(getattr(args, 'abl_w', 0.2)),
+        'warmup': max(0, int(getattr(args, 'abl_warmup', 10))),
+        'thr': float(getattr(args, 'abl_thr', 0.1)),
+        'l_abl': None,
+        'pixels': 0,
+        'grad_checked': False,
+    }
     best_performance = 0.0
     # NaN/Inf 守卫的容忍步数（连续非有限超过该值即中止），默认 20 步
     nan_patience = max(1, int(getattr(args, 'nan_patience', 20)))
@@ -863,12 +873,15 @@ def trainer_synapse(args, model, snapshot_path):
             l_main_bl = None
             l_sdf = None
             l_ds = None
+            l_abl = None
+            abl_dir = None
             if isinstance(outputs, dict):
                 # FDS：主输出 + 三级辅助 logits（各自上采样到 GT 分辨率后再算损失）
                 # weaveseg：额外带 sf/sb/su 三个上下文 logits，供 Eq.(12) 的后三项
                 aux = outputs.get('aux')
                 maps = {k: outputs[k] for k in ('sf', 'sb', 'su') if k in outputs} or None
                 sdf_map = outputs.get('sdf')
+                abl_dir = outputs.get('abl')
                 outputs = outputs['out']
             logits_main = outputs[0] if isinstance(outputs, (tuple, list)) else outputs
             if isinstance(outputs, (tuple, list)):
@@ -934,6 +947,26 @@ def trainer_synapse(args, model, snapshot_path):
                 gy, gx = torch.gradient(sdf_map, dim=(2, 3))
                 eik = (((gy ** 2 + gx ** 2).sqrt() - 1.0) ** 2 * band).sum() / cnt
                 loss = loss + float(getattr(args, 'sdf_w', 1.0)) * (l_sdf + 0.02 * eik)
+            if abl_state['on']:
+                if abl_dir is None:
+                    raise RuntimeError('--abl 1 但模型没有返回方向头输出（abl_head 未挂上）')
+                s_abl = 1.0 if abl_state['warmup'] <= 0 else \
+                    min(1.0, epoch_num / float(abl_state['warmup']))
+                if s_abl > 0:
+                    l_abl, n_pix, n_smp = active_boundary_loss(
+                        logits_main, abl_dir, label_batch, thr=abl_state['thr'])
+                    loss = loss + s_abl * abl_state['w'] * l_abl
+                    abl_state['l_abl'] = l_abl.detach()
+                    abl_state['pixels'] = n_pix
+                    if not abl_state.get('setup_logged'):
+                        abl_state['setup_logged'] = True
+                        logging.info(
+                            'ABL setup: lambda=%.3g warmup=%d thr=%.3g ramp=%.3f '
+                            'pdb_px=%d samples=%d L_abl=%.6f'
+                            % (abl_state['w'], abl_state['warmup'], abl_state['thr'],
+                               s_abl, n_pix, n_smp, float(l_abl.detach())))
+                else:
+                    abl_state['l_abl'] = None
             if cons_state['on']:
                 # 预热：第 0 轮系数 0，此时**不做**第二视角前向，与不挂该损失逐位一致；
                 # 之后线性升到 1（第 warmup 轮起满权重）。
@@ -972,6 +1005,23 @@ def trainer_synapse(args, model, snapshot_path):
                 optimizer.zero_grad(set_to_none=True)
                 continue
             (loss / grad_accum).backward()
+            # ABL 接线自检：第一次真正算到 ABL 项时，确认方向头确实收到了梯度
+            if abl_state['on'] and abl_state['l_abl'] is not None \
+                    and not abl_state['grad_checked']:
+                _net = getattr(model, 'module', model)
+                _head = getattr(_net, 'abl_head', None)
+                if _head is None:
+                    raise RuntimeError('--abl 1 但模型中找不到 abl_head（方向头未挂上）')
+                _g = sum(float(p.grad.detach().abs().sum()) for p in _head.parameters()
+                         if p.grad is not None)
+                _n = sum(p.numel() for p in _head.parameters())
+                logging.info('ABL wiring check: head_params=%d grad_abs_sum=%.3e '
+                             'lambda=%.3g warmup=%d thr=%.3g pdb_px=%d'
+                             % (_n, _g, abl_state['w'], abl_state['warmup'],
+                                abl_state['thr'], abl_state['pixels']))
+                if _g == 0.0:
+                    logging.warning('ABL wiring check: 方向头梯度为 0（无边界像素或未接入损失）')
+                abl_state['grad_checked'] = True
 
             # 梯度累积：攒够 grad_accum 个 micro-batch（或到 epoch 末尾）才更新一次
             if (i_batch + 1) % grad_accum != 0 and (i_batch + 1) != len(trainloader):
@@ -1012,6 +1062,9 @@ def trainer_synapse(args, model, snapshot_path):
                 writer.add_scalar('info/loss_sdf', l_sdf, iter_num)
             if l_ds is not None:
                 writer.add_scalar('info/loss_ds', l_ds, iter_num)
+            if l_abl is not None:
+                writer.add_scalar('info/loss_abl', l_abl, iter_num)
+                writer.add_scalar('info/abl_pdb', abl_state['pixels'], iter_num)
             if cons_state['l_cons'] is not None:
                 writer.add_scalar('info/loss_cons', cons_state['l_cons'], iter_num)
             rhd_parts = getattr(seg_loss, 'parts', None)
@@ -1030,7 +1083,7 @@ def trainer_synapse(args, model, snapshot_path):
                     % (loss_name, rhd_parts[0].item(), loss_name, rhd_parts[1].item(),
                        loss_name, rhd_parts[2].item()))
 
-            logging.info('iteration %d : loss : %f, loss_ce: %f%s%s%s%s%s%s' % (
+            logging.info('iteration %d : loss : %f, loss_ce: %f%s%s%s%s%s%s%s' % (
                 iter_num, loss.item(), loss_ce.item(),
                 '' if l_main_bl is None else ', loss_main_bl: %f' % l_main_bl.item(),
                 '' if l_sdf is None else ', loss_sdf: %f' % l_sdf.item(),
@@ -1038,6 +1091,8 @@ def trainer_synapse(args, model, snapshot_path):
                 '' if l_add is None else ', loss_add: %f' % l_add.item(),
                 '' if cons_state['l_cons'] is None else
                 ', loss_cons: %f' % cons_state['l_cons'].item(),
+                '' if l_abl is None else
+                ', loss_abl: %f (pdb %d)' % (l_abl.item(), abl_state['pixels']),
                 parts_str))
 
             if iter_num % 20 == 0:
