@@ -1,0 +1,7 @@
+priority,name,args
+0,ATTR-A0-LOSS10,train.py --dataset Carotid --list_dir ./lists/lists_official --recipe a0 --seed 42 --batch_size 8 --grad_accum 1 --max_epochs 100 --eval_test_every 0 --arch unet --unet_style plain --unet_base 64 --subset SPARC --tag attrw_a0loss10
+0,ATTR-A0-LOSS05,train.py --dataset Carotid --list_dir ./lists/lists_official --recipe a0 --seed 42 --batch_size 8 --grad_accum 1 --max_epochs 100 --eval_test_every 0 --arch unet --unet_style plain --unet_base 64 --subset SPARC --loss ce_dice --tag attrw_a0loss05
+0,ATTR-A0-FINALEP,train.py --dataset Carotid --list_dir ./lists/lists_official --recipe a0 --seed 42 --batch_size 8 --grad_accum 1 --max_epochs 100 --eval_test_every 0 --arch unet --unet_style plain --unet_base 64 --subset SPARC --select_val 0 --tag attrw_finalep
+0,ATTR-A0-OLDSPLIT,train.py --dataset Carotid --list_dir ./lists/lists_Carotid2D --recipe a0 --seed 42 --batch_size 8 --grad_accum 1 --max_epochs 100 --eval_test_every 0 --arch unet --unet_style plain --unet_base 64 --subset SPARC --select_val 0 --tag attrw_oldsplit
+0,ATTR-A0-RESUNET,train.py --dataset Carotid --list_dir ./lists/lists_official --recipe a0 --seed 42 --batch_size 8 --grad_accum 1 --max_epochs 100 --eval_test_every 0 --arch unet --unet_style res --unet_base 64 --subset SPARC --tag attrw_resunet
+0,ATTR-A0-LEGACYPREP,train.py --dataset Carotid --list_dir ./lists/lists_official --recipe a0 --seed 42 --batch_size 8 --grad_accum 1 --max_epochs 100 --eval_test_every 0 --arch unet --unet_style plain --unet_base 64 --subset SPARC --a0_prep 0 --tag attrw_legacyprep

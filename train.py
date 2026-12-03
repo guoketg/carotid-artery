@@ -38,14 +38,16 @@ parser.add_argument('--fusion', type=str, default='none', choices=['none', 'se',
                     help='feature fusion between main and wavelet branch')
 parser.add_argument('--arch', type=str, default='baseline',
                     choices=['baseline', 'dual', 'split', 'unet', 'wmren', 'ccfr',
-                             'fdfunet', 'weaveseg'],
+                             'fdfunet', 'weaveseg', 'unetpp', 'deeplabv3p'],
                     help='baseline = R50 + DecoderCup【默认 ResNet50 宿主，须显式写 --vit_layers 0】；'
                          '--vit_layers>=1 即完整 TransUNet【已封存，需 --allow_legacy_tu 1】/ '
                          'dual = 双骨干交错 + 四级双向融合 (D11) / '
                          'split = 局部(R50)与全局(ViT-B/16)彻底分离、14² 单点融合 / '
                          'unet = 纯卷积复现网络（独立训练，与 baseline 互不混用）/ '
                          'ccfr = ESWA-D-25-34301 两阶段复现（EA-Net + rectified flow 精修）/ '
-                         'fdfunet = Neural Networks 2024 多尺度频率滤波网络复现（UNet* + DRDAC + FEM）')
+                         'fdfunet = Neural Networks 2024 多尺度频率滤波网络复现（UNet* + DRDAC + FEM）/ '
+                         'unetpp = Zhou et al. 2018 UNet++ 嵌套密集跳连复现（不含深度监督）/ '
+                         'deeplabv3p = TorchVision ResNet50 主干 DeepLabv3+ 复现（ImageNet 预训练）')
 parser.add_argument('--unet_style', type=str, default='plain', choices=['plain', 'res'],
                     help='--arch unet 的宿主拓扑（2026-11-21 起默认 plain）：'
                          'plain = 标准 U-Net（MaxPool + 纯双卷积 + 双线性上采样 + 1×1 降维，'
@@ -148,6 +150,8 @@ parser.add_argument('--align_proto', type=int, default=0,
                          '0 = 既有口径（augment → z-score → scipy zoom order=3），默认不变')
 parser.add_argument('--gamma_aug', type=int, default=0,
                     help='1 = 训练集加 gamma 扰动（论文 augmentation 之一，默认关以保持既有实验口径）')
+parser.add_argument('--scale_jitter', type=float, default=0.0,
+                    help='训练期随机尺度抖动幅度（如 0.15 = 0.85~1.15 倍，0 关闭）')
 parser.add_argument('--asr', type=int, default=0,
                     help='1 = unet 解码器前三级（28²/56²/112²）把 up_conv 换成 WeaveSeg ICCV 2025 的 '
                          'ASR 自适应光谱细节精炼（cat + DBB 结构不变）')
@@ -219,7 +223,9 @@ parser.add_argument('--loss', type=str, default='ce_dice',
                     choices=['ce_dice', 'ce_dice46', 'ce_dice_unc', 'weave5', 'weave4',
                              'bce_wiou', 'bce_iou_dice', 'focal', 'tversky', 'boundary',
                              'mom', 'bdice', 'farfp', 'bndsoft', 'cvartail', 'rhd', 'rhdcvar', 'sw',
-                             'bce_dice', 'bce_dice_sum', 'bw_ce_dice'],
+                             'bce_dice', 'bce_dice_sum', 'bw_ce_dice', 'otbl',
+                             'otblu', 'otblv', 'otblsb', 'otblhd', 'cahl', 'surfdice', 'mmd', 'actcont',
+                             'bures', 'mw1'],
                     help='ce_dice = 0.5CE+0.5Dice（§0 口径）；ce_dice46 = 论文 Eq.(14) 的 0.4CE+0.6Dice；'
                          'ce_dice_unc = Kendall 同方差不确定性加权 CE+Dice（初值等价 0.5/0.5，额外对照）；'
                          'weave5 = WeaveSeg Eq.(12) 五项损失 1.0Mask+0.5L_fg+0.5L_bg+0.3L_tri+1.0L_uncert；'
@@ -275,6 +281,51 @@ parser.add_argument('--rhd_w', type=float, default=0.5,
 parser.add_argument('--rhd_iters', type=int, default=6,
                     help='距离剖面腐蚀次数 I（论文默认 2；本数据 HD 尾部中位约 5.4 px，'
                          'I 即为可感知的最大距离，超过 I 的距离被截断）')
+parser.add_argument('--otbl_w', type=float, default=0.05,
+                    help='otbl 的边界 OT 项权重（2026-12-02；代价已归一化到 [0,1]）')
+parser.add_argument('--otbl_k', type=int, default=256,
+                    help='otbl 每侧采样的边界点数（top-k 边界响应）')
+parser.add_argument('--otbl_tau', type=float, default=16.0,
+                    help='otbl 代价截断距离（像素）；超过 tau 的配对代价饱和为 1')
+parser.add_argument('--otbl_eps', type=float, default=0.1,
+                    help='otbl Sinkhorn 温度（越小越接近硬匹配）')
+parser.add_argument('--otbl_iters', type=int, default=20,
+                    help='otbl Sinkhorn 迭代次数')
+parser.add_argument('--otbl_spacing_yx', type=float, default=1.0,
+                    help='otbl 坐标的纵向/横向物理间距比（U-Net/R50 的 224 网格为 0.665）')
+parser.add_argument('--otbl_mass_tau', type=float, default=0.2,
+                    help='otblu 的边缘松弛 τ（KL-UOT 缩放指数 τ/(τ+ε)）；越大越接近平衡 OT')
+parser.add_argument('--eval_ckpt', type=str, default='',
+                    help='仅测试模式：加载该权重跑 test，并对比 原始/最大连通域/填洞 三种后处理')
+parser.add_argument('--mmd_w', type=float, default=0.2,
+                    help='mmd 边界核两样本距离的权重（与 otbl_w 同量级）')
+parser.add_argument('--mmd_sigma', type=float, default=0.1,
+                    help='mmd 高斯核带宽（归一化坐标，0.1 约等于 32 像素）')
+parser.add_argument('--bures_w', type=float, default=3.0,
+                    help='bures 边界均值+协方差损失的权重（初始约为主损失 8%）')
+parser.add_argument('--mw_w', type=float, default=0.5,
+                    help='mw1（max-sliced Wasserstein）边界损失的权重（初始约为主损失 5%）')
+parser.add_argument('--ac_w', type=float, default=0.1,
+                    help='actcont 周长/面积项的权重（初始约为主损失的 8%%）')
+parser.add_argument('--otbl_cost', type=str, default='clamp', choices=['clamp', 'soft'],
+                    help='otblv 代价形状：clamp=硬截断 min(d/τ,1)；soft=1−exp(−d/τ) 保序软截断')
+parser.add_argument('--otbl_term', type=str, default='sym', choices=['sym', 'fp', 'fn', 'max'],
+                    help='otblv 指派方向：sym=双向 Sinkhorn；fp=罚预测多余边界；'
+                         'fn=罚 GT 漏配边界；max=两侧取最大（最贴 HD）')
+parser.add_argument('--otbl_hd_w', type=float, default=0.2,
+                    help='otblhd 的边界 top-k HD 项权重')
+parser.add_argument('--otbl_hd_k', type=int, default=16,
+                    help='otblhd 每侧取最远的边界点数')
+parser.add_argument('--otbl_hd_tau', type=float, default=16.0,
+                    help='otblhd 的 HD 距离截断（像素）')
+parser.add_argument('--cahl_w', type=float, default=0.1,
+                    help='cahl 的孤立岛惩罚权重')
+parser.add_argument('--cahl_tau', type=float, default=8.0,
+                    help='cahl 的孤立岛距离阈值（像素）')
+parser.add_argument('--surfdice_w', type=float, default=0.5,
+                    help='surfdice 的表面 Dice 权重')
+parser.add_argument('--surfdice_tau', type=float, default=4.0,
+                    help='surfdice 的容差带半径（像素）')
 parser.add_argument('--rhd_alpha', type=float, default=150.0,
                     help='rhd_term=h 时 LogSumExp 的温度（论文默认 150）')
 parser.add_argument('--rhd_profile', type=str, default='mean', choices=['mean', 'tail', 'topk'],
@@ -974,10 +1025,10 @@ if args.fdfunet_ablate and args.arch != 'fdfunet':
     parser.error('--fdfunet_ablate 只接了 --arch fdfunet')
 if args.fdfunet_ablate and args.fdfunet_variant != 'full':
     parser.error('--fdfunet_ablate 只能叠在完整版上（--fdfunet_variant full）')
-if args.arch in ('unet', 'wmren', 'fdfunet'):
+if args.arch in ('unet', 'wmren', 'fdfunet', 'unetpp', 'deeplabv3p'):
     # 独立复现网络在 forward 内自算小波输入，数据集必须给 1 通道原图
     if args.fusion != 'none':
-        parser.error('--fusion 只接了 baseline，unet 是独立复现网络')
+        parser.error('--fusion 只接了 baseline，unet/unetpp/deeplabv3p 是独立复现网络')
     if args.main_input != 'raw':
         parser.error('--main_input 只接了 dual')
 if args.arch == 'split':
@@ -1207,7 +1258,7 @@ if __name__ == "__main__":
                 snapshot_path += '_T%dW%s' % (args.bdice_tau, args.bdice_w)
             if args.loss == 'sw':
                 snapshot_path += '_sw' + args.sw_mode
-        if args.arch in ('unet', 'wmren', 'fdfunet'):
+        if args.arch in ('unet', 'wmren', 'fdfunet', 'unetpp', 'deeplabv3p'):
             if args.arch == 'unet' and args.unet_style == 'plain':
                 # 标准 U-Net 宿主单独分目录（残差版快照一律归 _unet，不互相覆盖）
                 snapshot_path += '_punet'
@@ -1460,6 +1511,14 @@ if __name__ == "__main__":
                       use_drdac=full and args.fdfunet_ablate != 'no_drdac',
                       use_mfdf=full and args.fdfunet_ablate != 'no_mfdf',
                       use_asca=full and args.fdfunet_ablate != 'no_asca').cuda()
+    elif args.arch == 'unetpp':
+        # Zhou et al. 2018 UNet++：5 尺度嵌套密集跳连，只输出最终 logits
+        from networks.unetpp import UNetPP
+        net = UNetPP(in_channels=1, num_classes=args.num_classes).cuda()
+    elif args.arch == 'deeplabv3p':
+        # TorchVision DeepLabv3+（ResNet50 + ASPP，ImageNet 预训练主干）
+        from networks.deeplabv3p import DeepLabV3Plus
+        net = DeepLabV3Plus(in_channels=1, num_classes=args.num_classes).cuda()
     elif args.fusion != 'none':
         from networks.wavelet_model import WaveletTransUNet
         net = WaveletTransUNet(config_vit, img_size=args.img_size,
@@ -1515,6 +1574,12 @@ if __name__ == "__main__":
     if getattr(args, 'freeze', 'none') != 'none':
         from trainer import apply_freeze
         apply_freeze(net, args.freeze)
+
+    # 仅测试模式：加载已有权重，评估后处理对指标的影响（不训练）
+    if getattr(args, 'eval_ckpt', ''):
+        from trainer import eval_checkpoint_postproc
+        eval_checkpoint_postproc(args, net)
+        raise SystemExit(0)
 
     trainer = {'Synapse': trainer_synapse, 'Carotid': trainer_synapse,}
     if args.arch == 'ccfr':

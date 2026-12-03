@@ -434,6 +434,7 @@ def trainer_synapse(args, model, snapshot_path):
                                   split="train", img_size=args.img_size,
                                   gamma_aug=bool(getattr(args, 'gamma_aug', 0)),
                                   weight_file=weight_file,
+                                  scale_jitter=float(getattr(args, 'scale_jitter', 0.0)),
                                   align_proto=bool(getattr(args, 'align_proto', 0)),
                                   a0_proto=bool(getattr(args, 'a0_prep', 0)))
         test_set = CarotidDataset(root=args.root_path, list_file=os.path.join(split_dir, "test.txt"),
@@ -685,6 +686,191 @@ def trainer_synapse(args, model, snapshot_path):
             seg_loss.parts = (l_ce.detach(), l_dice.detach(),
                               l_in.detach(), l_far.detach())
             return total, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'otbl':
+        # 2026-12-02：软边界最优传输（OTBL）。A0 基础项 + otbl_w·Sinkhorn 边界匹配；
+        # 代价有界，避免 RHD 无界尾部在弱骨干上把 Dice 拉崩。
+        from utils import boundary_ot_loss
+        otbl_w = float(getattr(args, 'otbl_w', 0.05))
+        otbl_k = int(getattr(args, 'otbl_k', 256))
+        otbl_tau = float(getattr(args, 'otbl_tau', 16.0))
+        otbl_eps = float(getattr(args, 'otbl_eps', 0.1))
+        otbl_iters = int(getattr(args, 'otbl_iters', 20))
+        otbl_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_ot = boundary_ot_loss(out, label, k=otbl_k, tau=otbl_tau,
+                                    eps=otbl_eps, iters=otbl_iters,
+                                    spacing_yx=otbl_sy)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_ot.detach())
+            return l_main + otbl_w * l_ot, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'otblu':
+        # 2026-12-03：unbalanced OTBL。边缘约束用 KL 松弛，允许丢弃多余预测边界质量，
+        # 直接针对假阳岛与远端漏检；cost/采样与 otbl 完全一致，只改 Sinkhorn 边缘项。
+        from utils import boundary_ot_loss
+        otbl_w = float(getattr(args, 'otbl_w', 0.2))
+        otbl_k = int(getattr(args, 'otbl_k', 256))
+        otbl_tau = float(getattr(args, 'otbl_tau', 16.0))
+        otbl_eps = float(getattr(args, 'otbl_eps', 0.1))
+        otbl_iters = int(getattr(args, 'otbl_iters', 20))
+        otbl_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+        otbl_mass_tau = float(getattr(args, 'otbl_mass_tau', 0.2))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_ot = boundary_ot_loss(out, label, k=otbl_k, tau=otbl_tau,
+                                    eps=otbl_eps, iters=otbl_iters,
+                                    spacing_yx=otbl_sy, mass_tau=otbl_mass_tau)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_ot.detach())
+            return l_main + otbl_w * l_ot, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'otblv':
+        # 2026-12-03：OTBL 变体（代价形状 / 单边指派），用于分离 OT 的尾部机制。
+        from utils import boundary_ot_loss
+        otbl_w = float(getattr(args, 'otbl_w', 0.2))
+        otbl_k = int(getattr(args, 'otbl_k', 256))
+        otbl_tau = float(getattr(args, 'otbl_tau', 16.0))
+        otbl_eps = float(getattr(args, 'otbl_eps', 0.1))
+        otbl_iters = int(getattr(args, 'otbl_iters', 20))
+        otbl_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+        otbl_cost = str(getattr(args, 'otbl_cost', 'clamp'))
+        otbl_term = str(getattr(args, 'otbl_term', 'sym'))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_ot = boundary_ot_loss(out, label, k=otbl_k, tau=otbl_tau,
+                                    eps=otbl_eps, iters=otbl_iters,
+                                    spacing_yx=otbl_sy, cost_mode=otbl_cost,
+                                    term=otbl_term)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_ot.detach())
+            return l_main + otbl_w * l_ot, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'otblsb':
+        # 2026-12-03：半松弛 OT。GT 边缘硬约束（保证所有 GT 边界点被覆盖），
+        # 预测侧用 KL 松弛（允许丢弃假阳岛质量）。修复 UOT 两侧都放松导致梯度消失的问题。
+        from utils import boundary_ot_loss
+        otbl_w = float(getattr(args, 'otbl_w', 0.2))
+        otbl_k = int(getattr(args, 'otbl_k', 256))
+        otbl_tau = float(getattr(args, 'otbl_tau', 16.0))
+        otbl_eps = float(getattr(args, 'otbl_eps', 0.1))
+        otbl_iters = int(getattr(args, 'otbl_iters', 20))
+        otbl_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+        otbl_mass_tau = float(getattr(args, 'otbl_mass_tau', 0.2))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_ot = boundary_ot_loss(out, label, k=otbl_k, tau=otbl_tau,
+                                    eps=otbl_eps, iters=otbl_iters,
+                                    spacing_yx=otbl_sy, mass_tau=otbl_mass_tau,
+                                    hard_gt=True)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_ot.detach())
+            return l_main + otbl_w * l_ot, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'bures':
+        # 2026-12-03：Bures-Wasserstein（高斯 OT），闭式匹配边界点集均值+协方差。
+        from utils import boundary_bures_loss
+        bw_w = float(getattr(args, 'bures_w', 3.0))
+        bw_k = int(getattr(args, 'otbl_k', 256))
+        bw_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_bw = boundary_bures_loss(out, label, k=bw_k, spacing_yx=bw_sy)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_bw.detach())
+            return l_main + bw_w * l_bw, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'mw1':
+        # 2026-12-03：Max-sliced Wasserstein，取最差投影方向的 1D OT，直接对 HD 最坏方向。
+        from utils import boundary_maxsliced_loss
+        mw_w = float(getattr(args, 'mw_w', 0.5))
+        mw_k = int(getattr(args, 'otbl_k', 256))
+        mw_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_mw = boundary_maxsliced_loss(out, label, k=mw_k, spacing_yx=mw_sy)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_mw.detach())
+            return l_main + mw_w * l_mw, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'mmd':
+        # 2026-12-03：边界点集 MMD，非 OT 的分布对比路线。
+        from utils import boundary_mmd_loss
+        mmd_w = float(getattr(args, 'mmd_w', 0.2))
+        mmd_k = int(getattr(args, 'otbl_k', 256))
+        mmd_sigma = float(getattr(args, 'mmd_sigma', 0.1))
+        mmd_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_mmd = boundary_mmd_loss(out, label, k=mmd_k, sigma=mmd_sigma,
+                                      spacing_yx=mmd_sy)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_mmd.detach())
+            return l_main + mmd_w * l_mmd, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'actcont':
+        # 2026-12-03：active contour 周长/面积项，直接约束边界几何。
+        from utils import active_contour_loss
+        ac_w = float(getattr(args, 'ac_w', 1.0))
+        ac_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_ac = active_contour_loss(out, label, spacing_yx=ac_sy)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_ac.detach())
+            return l_main + ac_w * l_ac, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'otblhd':
+        # 2026-12-02：OTBL + 有界 top-k 边界 HD。OT 负责均值/ASSD，HD 项负责尾部。
+        from utils import boundary_ot_loss, boundary_topk_hd_loss
+        otbl_w = float(getattr(args, 'otbl_w', 0.5))
+        otbl_k = int(getattr(args, 'otbl_k', 256))
+        otbl_tau = float(getattr(args, 'otbl_tau', 16.0))
+        otbl_eps = float(getattr(args, 'otbl_eps', 0.1))
+        otbl_iters = int(getattr(args, 'otbl_iters', 20))
+        otbl_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+        hd_w = float(getattr(args, 'otbl_hd_w', 0.2))
+        hd_k = int(getattr(args, 'otbl_hd_k', 16))
+        hd_tau = float(getattr(args, 'otbl_hd_tau', 16.0))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_ot = boundary_ot_loss(out, label, k=otbl_k, tau=otbl_tau,
+                                    eps=otbl_eps, iters=otbl_iters,
+                                    spacing_yx=otbl_sy)
+            l_hd = boundary_topk_hd_loss(out, label, k=otbl_k, hd_k=hd_k,
+                                         tau=hd_tau, spacing_yx=otbl_sy)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(),
+                              l_ot.detach(), l_hd.detach())
+            return l_main + otbl_w * l_ot + hd_w * l_hd, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'cahl':
+        # 2026-12-02：连通域/孤立岛惩罚，针对 HD 的 max 尾部。
+        from utils import connectivity_aware_loss
+        cahl_w = float(getattr(args, 'cahl_w', 0.1))
+        cahl_tau = float(getattr(args, 'cahl_tau', 8.0))
+        cahl_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_c = connectivity_aware_loss(out, label, tau=cahl_tau,
+                                          spacing_yx=cahl_sy)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_c.detach())
+            return l_main + cahl_w * l_c, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'surfdice':
+        # 2026-12-02：容差带表面 Dice，直接对齐边界带命中。
+        from utils import surface_dice_loss
+        sd_w = float(getattr(args, 'surfdice_w', 0.5))
+        sd_tau = float(getattr(args, 'surfdice_tau', 4.0))
+        sd_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_sd = surface_dice_loss(out, label, tau=sd_tau, spacing_yx=sd_sy)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_sd.detach())
+            return l_main + sd_w * l_sd, l_ce
         seg_loss.parts = None
     elif loss_name == 'mom':
         # 2026-11-27：全局形状矩匹配（面积/质心/二阶矩），作用面与 DDBE 不重叠
@@ -1240,3 +1426,54 @@ def trainer_synapse(args, model, snapshot_path):
                          summary["delta_area"]["mean"], summary["delta_area"]["std"],
                          summary["abs_delta_area"]["mean"]))
     return "Training Finished!"
+
+
+def _postproc_mask(pred, mode):
+    """测试期后处理：保留最大连通域 / 再填洞。GT 全为单连通域，可安全使用。"""
+    from scipy import ndimage
+    p = pred.astype(np.uint8)
+    if mode == 'none':
+        return p
+    lab, n = ndimage.label(p)
+    if n > 1:
+        sizes = np.bincount(lab.ravel())
+        sizes[0] = 0
+        p = (lab == int(sizes.argmax())).astype(np.uint8)
+    if mode == 'largest_fill':
+        p = ndimage.binary_fill_holes(p).astype(np.uint8)
+    return p
+
+
+def eval_checkpoint_postproc(args, model):
+    """只做 test 评估：加载 --eval_ckpt，对比原始 / 最大连通域 / 最大连通域+填洞。"""
+    from datasets.dataset_carotid import CarotidDataset
+    from metrics_carotid import compute_case_metrics, summarize
+
+    split_dir = os.path.join(args.list_dir, args.subset)
+    ds = CarotidDataset(root=args.root_path, list_file=os.path.join(split_dir, 'test.txt'),
+                        split='test', img_size=args.img_size,
+                        align_proto=bool(getattr(args, 'align_proto', 0)),
+                        a0_proto=bool(getattr(args, 'a0_prep', 0)))
+    dl = DataLoader(ds, batch_size=1, shuffle=False, num_workers=0)
+    model.load_state_dict(torch.load(args.eval_ckpt))
+    model.eval()
+
+    modes = ('none', 'largest', 'largest_fill')
+    acc = {m: [] for m in modes}
+    with torch.no_grad():
+        for batch in dl:
+            logits = _primary_out(model(batch['image'].cuda()))
+            pred = torch.argmax(logits, dim=1).cpu().numpy()[0]
+            for m in modes:
+                pm = _postproc_mask(pred, m)
+                pred_o, gt_o, spacing = original_grid_pair(pm, args.root_path, batch['case'][0])
+                rec = compute_case_metrics(pred_o, gt_o, spacing=spacing)
+                rec['case'] = batch['case'][0]
+                acc[m].append(rec)
+
+    for m in modes:
+        s = summarize(acc[m])
+        print('postproc %-12s dice=%.2f assd=%.4f hd=%.4f hd95=%.4f n=%d' % (
+            m, s['dice']['mean'] * 100, s['assd']['mean'], s['hd']['mean'],
+            s['hd95']['mean'], len(acc[m])))
+

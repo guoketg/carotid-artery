@@ -302,6 +302,365 @@ def _rhd_topk(prob, gt, term='sym', k=64, tau=0.5, scale=16.0, eps=1e-6,
     return (per * valid).sum() / valid.sum().clamp(min=1.0)
 
 
+def boundary_ot_loss(logits, label, k=256, tau=16.0, eps=0.1, iters=20,
+                     spacing_yx=1.0, mass_tau=None, cost_mode='clamp', term='sym',
+                     hard_gt=False):
+    """软边界最优传输损失（OTBL，2026-12-02）。
+
+    直接匹配「预测边界点集」与「GT 边界点集」的分布：
+      1. 预测边界 b_p = p − minpool3x3(p)，GT 边界 b_g = gt − minpool3x3(gt)；
+      2. 两侧各取响应最大的 k 个边界像素，坐标固定，质量用边界响应归一；
+      3. 代价 C = ||P−G|| / 对角线，按 tau 截断到 [0,1]（有界，避免单个远端像素主导）；
+      4. Sinkhorn 求传输计划 T，损失 = Σ T·C。
+    梯度只经预测边界质量 a 回流到选中的边界像素；GT 侧不带梯度。
+    目标是对齐 ASSD/HD 的边界分布，而不是像 RHD 那样用无界距离挖最远点。
+
+    mass_tau=None 为平衡 OT（历史 OTBL 口径）；给 float 时改为 unbalanced OT
+    （Chizat et al. 2017），边缘约束用 KL 松弛，缩放指数 mass_tau/(mass_tau+eps)。
+    这样多余/缺失的边界质量可以被丢弃，而不是强行配对，适合假阳岛与远端漏检。
+
+    cost_mode='soft' 时用 1−exp(−d/τ) 替代硬截断 min(d/τ,1)，保留远近排序；
+    term='fp'/'fn'/'max' 时改用半松弛单边 OT（soft-min 指派），分别罚
+    预测边界多余点 / GT 边界漏配点 / 两者取最大（最贴 HD）。
+    """
+    if logits.shape[1] == 1:
+        prob = torch.sigmoid(logits)
+    else:
+        prob = torch.softmax(logits, dim=1)[:, 1:2]
+    if label.dim() == 4:
+        gt = (label[:, :1] > 0.5).float()
+    else:
+        gt = (label[:, None] > 0.5).float()
+
+    def _bnd(m):
+        mn = -F.max_pool2d(-m, kernel_size=3, stride=1, padding=1)
+        return (m - mn).clamp(min=0.0)
+
+    bp = _bnd(prob)
+    bg = _bnd(gt)
+    b, _, h, w = prob.shape
+    kk = min(int(k), h * w)
+    wp, ip = torch.topk(bp.flatten(1), kk, dim=1)
+    wg, ig = torch.topk(bg.flatten(1), kk, dim=1)
+
+    ys = torch.arange(h, device=prob.device, dtype=prob.dtype) * float(spacing_yx)
+    xs = torch.arange(w, device=prob.device, dtype=prob.dtype)
+    yy = ys.view(1, h, 1).expand(b, h, w).reshape(b, -1)
+    xx = xs.view(1, 1, w).expand(b, h, w).reshape(b, -1)
+    coords = torch.stack([yy, xx], dim=-1)
+    P = torch.gather(coords, 1, ip.unsqueeze(-1).expand(-1, -1, 2))
+    G = torch.gather(coords, 1, ig.unsqueeze(-1).expand(-1, -1, 2))
+
+    diag = math.sqrt((h * float(spacing_yx)) ** 2 + w ** 2)
+    C = torch.cdist(P, G) / diag
+    uC = C / max(float(tau) / diag, 1e-6)
+    if cost_mode == 'soft':
+        C = 1.0 - torch.exp(-uC)
+    else:
+        C = torch.clamp(uC, max=1.0)
+
+    a = wp / (wp.sum(dim=1, keepdim=True) + 1e-6)
+    bmass = wg / (wg.sum(dim=1, keepdim=True) + 1e-6)
+    if term == 'sym':
+        Kmat = torch.exp(-C / float(eps))
+        u = torch.ones_like(a)
+        v = torch.ones_like(bmass)
+        if mass_tau is None:
+            for _ in range(int(iters)):
+                u = a / (torch.bmm(Kmat, v.unsqueeze(-1)).squeeze(-1) + 1e-6)
+                v = bmass / (torch.bmm(Kmat.transpose(1, 2), u.unsqueeze(-1)).squeeze(-1) + 1e-6)
+        else:
+            expo = float(mass_tau) / (float(mass_tau) + float(eps))
+            for _ in range(int(iters)):
+                u = (a / (torch.bmm(Kmat, v.unsqueeze(-1)).squeeze(-1) + 1e-6)).clamp_min(1e-12).pow(expo)
+                if hard_gt:
+                    # 半松弛：GT 边缘硬约束（保证每个 GT 边界点被覆盖），只放松预测侧
+                    v = bmass / (torch.bmm(Kmat.transpose(1, 2), u.unsqueeze(-1)).squeeze(-1) + 1e-6)
+                else:
+                    v = (bmass / (torch.bmm(Kmat.transpose(1, 2), u.unsqueeze(-1)).squeeze(-1) + 1e-6)).clamp_min(1e-12).pow(expo)
+        T = u.unsqueeze(-1) * Kmat * v.unsqueeze(1)
+        ot = (T * C).sum(dim=(1, 2))
+    else:
+        # 半松弛单边指派：对侧用「质量加权 soft-min」求距离，梯度经预测边界质量 a 回流。
+        log_a = torch.log(a + 1e-12)
+        log_b = torch.log(bmass + 1e-12)
+        l_fp = (a * (-float(eps) * torch.logsumexp(log_b.unsqueeze(1) - C / float(eps), dim=2))).sum(dim=1)
+        l_fn = (bmass * (-float(eps) * torch.logsumexp(log_a.unsqueeze(-1) - C / float(eps), dim=1))).sum(dim=1)
+        if term == 'fp':
+            ot = l_fp
+        elif term == 'fn':
+            ot = l_fn
+        elif term == 'max':
+            ot = torch.maximum(l_fp, l_fn)
+        else:
+            raise ValueError('未知 term %r' % (term,))
+    valid = (bg.flatten(1).sum(dim=1) > 0).float()
+    return (ot * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def boundary_mmd_loss(logits, label, k=256, sigma=0.1, spacing_yx=1.0):
+    """边界点集上的 MMD（核两样本检验，2026-12-03）。
+
+    与 OTBL 的区别：不做质量搬运，直接比较两组边界点在 RKHS 中的均值嵌入；
+    用边界响应作质量权重，梯度经权重回传，不需要 Sinkhorn 迭代。
+    sigma 为归一化坐标下的高斯核带宽。
+    """
+    prob, gt = _prob_gt_binary(logits, label)
+    bp = _soft_boundary_map(prob)
+    bg = _soft_boundary_map(gt)
+    b, _, h, w = prob.shape
+    kk = min(int(k), h * w)
+    wp, ip = torch.topk(bp.flatten(1), kk, dim=1)
+    wg, ig = torch.topk(bg.flatten(1), kk, dim=1)
+    aw = wp / wp.sum(dim=1, keepdim=True).clamp(min=1e-6)
+    bw = wg / wg.sum(dim=1, keepdim=True).clamp(min=1e-6)
+
+    sy = float(spacing_yx)
+    diag = math.sqrt((h * sy) ** 2 + float(w) ** 2)
+    scale_y = sy / diag
+    scale_x = 1.0 / diag
+
+    def _coords(idx):
+        y = (idx // w).float() * scale_y
+        x = (idx % w).float() * scale_x
+        return torch.stack([y, x], dim=-1)
+
+    p = _coords(ip)
+    g = _coords(ig)
+    dpp = torch.cdist(p, p).pow(2)
+    dgg = torch.cdist(g, g).pow(2)
+    dpg = torch.cdist(p, g).pow(2)
+    gamma = 1.0 / (2.0 * float(sigma) ** 2)
+    kpp = torch.exp(-gamma * dpp)
+    kgg = torch.exp(-gamma * dgg)
+    kpg = torch.exp(-gamma * dpg)
+    mmd2 = (torch.einsum('bi,bij,bj->b', aw, kpp, aw)
+            + torch.einsum('bi,bij,bj->b', bw, kgg, bw)
+            - 2.0 * torch.einsum('bi,bij,bj->b', aw, kpg, bw))
+    valid = (bg.flatten(1).sum(dim=1) > 0).float()
+    return (mmd2.clamp(min=0.0) * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def active_contour_loss(logits, label=None, spacing_yx=1.0, eps=1e-6):
+    """Active contour 长度项（2026-12-03）：周长/面积比，鼓励紧凑边界。
+
+    与距离/OT 无关，直接对预测边界的几何长度做惩罚；分母用面积归一化，
+    避免整体收缩。假阳岛会抬高周长但不增加多少面积，因此该项主要压孤立岛。
+    """
+    prob, _ = _prob_gt_binary(logits, label)
+    sy = float(spacing_yx)
+    dy = (prob[:, :, 1:, :] - prob[:, :, :-1, :]).abs().mean(dim=(1, 2, 3)) * sy
+    dx = (prob[:, :, :, 1:] - prob[:, :, :, :-1]).abs().mean(dim=(1, 2, 3))
+    per = dy + dx
+    area = prob.mean(dim=(1, 2, 3))
+    return (per / (area + eps)).mean()
+
+
+def _prob_gt_binary(logits, label):
+    if logits.shape[1] == 1:
+        prob = torch.sigmoid(logits)
+    else:
+        prob = torch.softmax(logits, dim=1)[:, 1:2]
+    if label.dim() == 4:
+        gt = (label[:, :1] > 0.5).float()
+    else:
+        gt = (label[:, None] > 0.5).float()
+    return prob, gt
+
+
+def _soft_boundary_map(m):
+    mn = -F.max_pool2d(-m, kernel_size=3, stride=1, padding=1)
+    return (m - mn).clamp(min=0.0)
+
+
+def _boundary_points(logits, label, k=256, spacing_yx=1.0):
+    """取边界响应最强的 k 个点，返回归一化坐标、归一化质量权重和 GT 边界图。"""
+    prob, gt = _prob_gt_binary(logits, label)
+    bp = _soft_boundary_map(prob)
+    bg = _soft_boundary_map(gt)
+    b, _, h, w = prob.shape
+    kk = min(int(k), h * w)
+    wp, ip = torch.topk(bp.flatten(1), kk, dim=1)
+    wg, ig = torch.topk(bg.flatten(1), kk, dim=1)
+    aw = wp / wp.sum(dim=1, keepdim=True).clamp(min=1e-6)
+    bw = wg / wg.sum(dim=1, keepdim=True).clamp(min=1e-6)
+    sy = float(spacing_yx)
+    diag = math.sqrt((h * sy) ** 2 + float(w) ** 2)
+
+    def _coords(idx):
+        y = (idx // w).float() * (sy / diag)
+        x = (idx % w).float() * (1.0 / diag)
+        return torch.stack([y, x], dim=-1)
+
+    return _coords(ip), aw, _coords(ig), bw, bg
+
+
+def boundary_bures_loss(logits, label, k=256, spacing_yx=1.0, reg=1e-4):
+    """Bures-Wasserstein（高斯 OT，2026-12-03）：匹配边界点集的均值与协方差。
+
+    闭式解，无 Sinkhorn 迭代；均值项管整体偏移，协方差项管形状/尺度。
+    """
+    p, a, g, b, bg = _boundary_points(logits, label, k=k, spacing_yx=spacing_yx)
+    mp = (a.unsqueeze(-1) * p).sum(dim=1)
+    mg = (b.unsqueeze(-1) * g).sum(dim=1)
+    dp = p - mp.unsqueeze(1)
+    dg = g - mg.unsqueeze(1)
+    eye = torch.eye(2, device=p.device).unsqueeze(0) * float(reg)
+    cp = torch.einsum('bi,bij,bik->bjk', a, dp, dp) + eye
+    cg = torch.einsum('bi,bij,bik->bjk', b, dg, dg) + eye
+
+    def _sqrtm(s):
+        ev, evec = torch.linalg.eigh(s)
+        return evec @ torch.diag_embed(ev.clamp(min=0.0).sqrt()) @ evec.transpose(-1, -2)
+
+    sp = _sqrtm(cp)
+    m = sp @ cg @ sp
+    ev_m = torch.linalg.eigvalsh(m).clamp(min=0.0)
+    trace_term = (cp.diagonal(dim1=-2, dim2=-1).sum(-1)
+                  + cg.diagonal(dim1=-2, dim2=-1).sum(-1)
+                  - 2.0 * ev_m.sqrt().sum(-1))
+    mean_term = ((mp - mg) ** 2).sum(-1)
+    loss = mean_term + trace_term
+    valid = (bg.flatten(1).sum(dim=1) > 0).float()
+    return (loss * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def boundary_maxsliced_loss(logits, label, k=256, spacing_yx=1.0,
+                            dirs=32, grid=64):
+    """Max-sliced Wasserstein（2026-12-03）：随机方向投影，取最差方向的 1D OT。
+
+    1D 分位数用加权经验 CDF 插值，梯度经权重回传；不依赖 Sinkhorn。
+    """
+    p, a, g, b, bg = _boundary_points(logits, label, k=k, spacing_yx=spacing_yx)
+    dev = p.device
+    ang = torch.linspace(0.0, math.pi, int(dirs) + 1, device=dev)[:-1]
+    d = torch.stack([torch.cos(ang), torch.sin(ang)], dim=-1)  # (D,2)
+    qgrid = ((torch.arange(int(grid), device=dev, dtype=p.dtype) + 0.5) / float(grid))
+
+    def _quantiles(x, w):
+        proj = x @ d.t()  # (B,k,D)
+        ps, idx = torch.sort(proj, dim=1)
+        ws = torch.gather(w.unsqueeze(-1).expand(-1, -1, d.shape[0]), 1, idx)
+        cum = torch.cumsum(ws, dim=1).clamp(max=1.0)
+        ps = ps.transpose(1, 2).contiguous()   # (B,D,k)
+        cum = cum.transpose(1, 2).contiguous()
+        q = qgrid.view(1, 1, -1).expand(p.shape[0], d.shape[0], -1).contiguous()
+        j = torch.searchsorted(cum, q, right=True).clamp(1, ps.shape[-1] - 1)
+        c0 = torch.gather(cum, 2, j - 1)
+        c1 = torch.gather(cum, 2, j)
+        p0 = torch.gather(ps, 2, j - 1)
+        p1 = torch.gather(ps, 2, j)
+        alpha = ((q - c0) / (c1 - c0 + 1e-8)).clamp(0.0, 1.0)
+        return (1.0 - alpha) * p0 + alpha * p1
+
+    qp = _quantiles(p, a)
+    qg = _quantiles(g, b)
+    per_dir = (qp - qg).abs().mean(dim=-1)  # (B,D)
+    loss = per_dir.max(dim=-1).values
+    valid = (bg.flatten(1).sum(dim=1) > 0).float()
+    return (loss * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+
+def boundary_topk_hd_loss(logits, label, k=256, hd_k=16, tau=16.0,
+                          spacing_yx=1.0, term='sym'):
+    """边界点集上的有界 top-k HD（2026-12-02，OTBL 缺失的 HD 项）。
+
+    与 RHD 的区别：只在预测/GT 的边界点上取距离，不再对所有前景像素做质量归一；
+    与 OTBL 的区别：OT 项匹配均值，这里固定取最远 hd_k 个边界点，专门压 HD 尾部。
+    """
+    prob, gt = _prob_gt_binary(logits, label)
+    bp = _soft_boundary_map(prob)
+    bg = _soft_boundary_map(gt)
+    b, _, h, w = prob.shape
+    kk = min(int(k), h * w)
+    _, ip = torch.topk(bp.flatten(1), kk, dim=1)
+    _, ig = torch.topk(bg.flatten(1), kk, dim=1)
+
+    ys = torch.arange(h, device=prob.device, dtype=prob.dtype) * float(spacing_yx)
+    xs = torch.arange(w, device=prob.device, dtype=prob.dtype)
+    yy = ys.view(1, h, 1).expand(b, h, w).reshape(b, -1)
+    xx = xs.view(1, 1, w).expand(b, h, w).reshape(b, -1)
+    coords = torch.stack([yy, xx], dim=-1)
+    P = torch.gather(coords, 1, ip.unsqueeze(-1).expand(-1, -1, 2))
+    G = torch.gather(coords, 1, ig.unsqueeze(-1).expand(-1, -1, 2))
+
+    D = torch.cdist(P, G)
+    d_pg = D.min(dim=2).values
+    d_gp = D.min(dim=1).values
+    kd = min(int(hd_k), kk)
+    fp = torch.topk(d_pg, kd, dim=1).values.mean(dim=1)
+    fn = torch.topk(d_gp, kd, dim=1).values.mean(dim=1)
+    per = 0.5 * (fp + fn) if term == 'sym' else torch.maximum(fp, fn)
+    per = torch.clamp(per / max(float(tau), 1e-6), max=1.0)
+    valid = ((gt.flatten(1).sum(dim=1) > 0) &
+             (bp.flatten(1).sum(dim=1) > 0)).float()
+    return (per * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def connectivity_aware_loss(logits, label, tau=8.0, spacing_yx=1.0):
+    """连通域/孤立岛惩罚（CAHL，2026-12-02）。
+
+    对预测做阈值化并取最大连通域，罚远离该主连通域的前景概率；梯度只经 prob 回传。
+    目标：HD 的 max 尾部常由远离主体的孤立假阳岛主导，这一项与距离/边界损失正交。
+    """
+    from scipy.ndimage import label as nd_label, distance_transform_edt
+    prob, gt = _prob_gt_binary(logits, label)
+    b = prob.shape[0]
+    vals = []
+    for i in range(b):
+        if float(gt[i].sum()) <= 0.0:
+            vals.append(prob.new_zeros(()))
+            continue
+        pred = (prob[i, 0].detach().cpu().numpy() > 0.5)
+        if pred.sum() == 0:
+            vals.append(prob.new_zeros(()))
+            continue
+        lab, n = nd_label(pred)
+        if n <= 1:
+            vals.append(prob.new_zeros(()))
+            continue
+        counts = np.bincount(lab.ravel())
+        counts[0] = 0
+        main = lab == int(counts.argmax())
+        d = distance_transform_edt(~main, sampling=(float(spacing_yx), 1.0))
+        d = torch.from_numpy(d).to(device=prob.device, dtype=prob.dtype)
+        pen = prob[i, 0] * torch.clamp(d - float(tau), min=0.0)
+        vals.append(pen.mean() / max(float(tau), 1e-6))
+    return torch.stack(vals).mean()
+
+
+def surface_dice_loss(logits, label, tau=4.0, spacing_yx=1.0):
+    """容差带表面 Dice 损失（2026-12-02）：1 - SurfaceDice(tau)。
+
+    只保留边界带到边界带的命中，不惩罚内部/远处；与 HD95 的口径接近。
+    """
+    from scipy.ndimage import distance_transform_edt
+    prob, gt = _prob_gt_binary(logits, label)
+    bp = _soft_boundary_map(prob)
+    bg = _soft_boundary_map(gt)
+    b = prob.shape[0]
+    vals = []
+    for i in range(b):
+        if float(gt[i].sum()) <= 0.0:
+            vals.append(prob.new_zeros(()))
+            continue
+        g = (bg[i, 0].detach().cpu().numpy() > 0.5)
+        p = (bp[i, 0].detach().cpu().numpy() > 0.5)
+        if p.sum() == 0:
+            vals.append(prob.new_ones(()))
+            continue
+        dg = distance_transform_edt(~g, sampling=(float(spacing_yx), 1.0))
+        dp = distance_transform_edt(~p, sampling=(float(spacing_yx), 1.0))
+        dg = torch.from_numpy(dg).to(device=prob.device, dtype=prob.dtype)
+        dp = torch.from_numpy(dp).to(device=prob.device, dtype=prob.dtype)
+        hit_p = (bp[i, 0] * (dg <= float(tau)).float()).sum()
+        hit_g = (bg[i, 0] * (dp <= float(tau)).float()).sum()
+        denom = bp[i, 0].sum() + bg[i, 0].sum()
+        vals.append(1.0 - (hit_p + hit_g) / denom.clamp(min=1e-6))
+    return torch.stack(vals).mean()
+
+
 def regional_hd_loss(logits, label, term='sym', iters=6, alpha=150.0, eps=1e-6,
                      gate_map=None, gate_gamma=0.0, profile='mean', p=4.0,
                      topk=64, topk_tau=0.5, topk_scale=16.0,

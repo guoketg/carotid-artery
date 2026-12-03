@@ -198,7 +198,8 @@ class CarotidDataset(Dataset):
     """颈动脉斑块 2D 超声切片数据集，返回单通道图像与二值标签"""
 
     def __init__(self, root, list_file, split="train", img_size=224, augment=True, use_wavelet=False,
-                 gamma_aug=False, weight_file=None, align_proto=False, a0_proto=False):
+                 gamma_aug=False, weight_file=None, align_proto=False, a0_proto=False,
+                 scale_jitter=0.0):
         self.root = root
         self.split = split
         # 2026-11-20：对齐同组研究生的 UNet 复现口径（min-max + cv2 cubic + 强增强）。
@@ -212,6 +213,8 @@ class CarotidDataset(Dataset):
         self.use_wavelet = use_wavelet
         # BDFR-Net 论文的 augmentation 含 gamma 扰动；默认关，保持既有实验口径不变
         self.gamma_aug = gamma_aug
+        # 训练期随机尺度抖动：图像与标签同步缩放后中心裁剪/补零回原尺寸
+        self.scale_jitter = float(scale_jitter)
         self.samples = read_list(list_file)
         if not self.samples:
             raise RuntimeError(f"列表为空: {list_file}")
@@ -239,6 +242,22 @@ class CarotidDataset(Dataset):
             if hi > lo:
                 g = random.uniform(0.7, 1.4)
                 image = np.power((image - lo) / (hi - lo), g) * (hi - lo) + lo
+        if self.scale_jitter > 0 and random.random() < 0.5:
+            # 随机尺度抖动：放大后中心裁剪，缩小后中心补零；标签用最近邻
+            s = random.uniform(1.0 - self.scale_jitter, 1.0 + self.scale_jitter)
+            h, w = image.shape[:2]
+            nh, nw = max(1, int(round(h * s))), max(1, int(round(w * s)))
+            image = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_CUBIC)
+            label = cv2.resize(label, (nw, nh), interpolation=cv2.INTER_NEAREST)
+            canvas_i = np.zeros((h, w), dtype=image.dtype)
+            canvas_l = np.zeros((h, w), dtype=label.dtype)
+            y0, x0 = (nh - h) // 2, (nw - w) // 2
+            sy0, sx0 = max(0, y0), max(0, x0)
+            dy0, dx0 = max(0, -y0), max(0, -x0)
+            ch, cw = min(h, nh), min(w, nw)
+            canvas_i[dy0:dy0 + ch, dx0:dx0 + cw] = image[sy0:sy0 + ch, sx0:sx0 + cw]
+            canvas_l[dy0:dy0 + ch, dx0:dx0 + cw] = label[sy0:sy0 + ch, sx0:sx0 + cw]
+            image, label = canvas_i, canvas_l
         return np.ascontiguousarray(image), np.ascontiguousarray(label)
 
     def __getitem__(self, index):
