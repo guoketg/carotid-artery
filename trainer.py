@@ -774,10 +774,12 @@ def trainer_synapse(args, model, snapshot_path):
         bw_w = float(getattr(args, 'bures_w', 3.0))
         bw_k = int(getattr(args, 'otbl_k', 256))
         bw_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+        bw_mode = str(getattr(args, 'bures_mode', 'both'))
 
         def seg_loss(out, label):
             l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
-            l_bw = boundary_bures_loss(out, label, k=bw_k, spacing_yx=bw_sy)
+            l_bw = boundary_bures_loss(out, label, k=bw_k, spacing_yx=bw_sy,
+                                       mode=bw_mode)
             seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_bw.detach())
             return l_main + bw_w * l_bw, l_ce
         seg_loss.parts = None
@@ -1086,6 +1088,32 @@ def trainer_synapse(args, model, snapshot_path):
                 loss, loss_ce = aux_loss(outputs, label_batch, maps)
             else:
                 loss, loss_ce = seg_loss(outputs, label_batch)
+            # 2026-12-03：可叠加的边界/几何正则项，权重默认 0，不改主损失结构。
+            biou_w = float(getattr(args, 'biou_w', 0.0))
+            curv_w = float(getattr(args, 'curv_w', 0.0))
+            norm_w = float(getattr(args, 'norm_w', 0.0))
+            sp_w = float(getattr(args, 'sp_w', 0.0))
+            sc_w = float(getattr(args, 'sc_w', 0.0))
+            if (biou_w or curv_w or norm_w or sp_w or sc_w) and torch.is_tensor(logits_main):
+                from utils import (boundary_iou_loss, curvature_loss,
+                                   normal_consistency_loss, star_polar_loss,
+                                   star_convex_projection_loss)
+                l_geo = torch.zeros((), device=logits_main.device)
+                if biou_w:
+                    l_geo = l_geo + biou_w * boundary_iou_loss(
+                        logits_main, label_batch,
+                        band=int(getattr(args, 'biou_band', 3)))
+                if curv_w:
+                    l_geo = l_geo + curv_w * curvature_loss(logits_main, label_batch)
+                if norm_w:
+                    l_geo = l_geo + norm_w * normal_consistency_loss(
+                        logits_main, label_batch)
+                if sp_w:
+                    l_geo = l_geo + sp_w * star_polar_loss(logits_main, label_batch)
+                if sc_w:
+                    l_geo = l_geo + sc_w * star_convex_projection_loss(
+                        logits_main, label_batch)
+                loss = loss + l_geo
             # 2026-11-28：三项「文献族」附加损失（Poly-1 / 软周长 / 边缘梯度对齐）。
             # 全部挂在主损失之外，默认权重 0；只读 logits/label/image，不改主损失结构。
             l_add = None

@@ -52,10 +52,11 @@ class _Up(nn.Module):
 class UNetPP(nn.Module):
     """UNet++ 主干，单输入单输出：输入 (B,1,H,W) → logits (B,num_classes,H,W)。"""
 
-    def __init__(self, in_channels=1, num_classes=2, base_channel=32):
+    def __init__(self, in_channels=1, num_classes=2, base_channel=32, ds=False):
         super().__init__()
         self.in_channels = int(in_channels)
         self.base_channel = int(base_channel)
+        self.ds = bool(ds)
         chs = [self.base_channel * m for m in (1, 2, 4, 8, 16)]
 
         # X^{0,0}：输入双卷积
@@ -74,6 +75,9 @@ class UNetPP(nn.Module):
                     "conv": _DoubleConv(chs[i] * (j + 1), chs[i]),
                 })
         self.head = nn.Conv2d(chs[0], num_classes, 1)
+        # 论文的深度监督：对 X^{0,1..3} 各加 1×1 分类头
+        self.aux_heads = nn.ModuleList(
+            [nn.Conv2d(chs[0], num_classes, 1) for _ in range(3)]) if self.ds else None
 
     def forward(self, x):
         if x.dim() == 3:
@@ -89,7 +93,12 @@ class UNetPP(nn.Module):
                     feats[(i + 1, j - 1)], same[0].shape[-2:])
                 feats[(i, j)] = self.nodes["%d_%d" % (i, j)]["conv"](
                     torch.cat(same + [up], dim=1))
-        return self.head(feats[(0, 4)])
+        out = self.head(feats[(0, 4)])
+        if not self.ds:
+            return out
+        aux = [(self.aux_heads[j - 1](feats[(0, j)]), w)
+               for j, w in ((1, 0.4), (2, 0.3), (3, 0.2))]
+        return {'out': out, 'aux': aux}
 
     def load_from(self, weights):
         """train.py 统一调用的预训练加载入口；UNet++ 从零训练，直接跳过。"""

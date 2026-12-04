@@ -72,6 +72,30 @@
 
 CPU 单测：Bures 0.0354、梯度 4.7e-3；Max-sliced 0.1374、梯度 1.7e-2，均有限。1 epoch GPU 冒烟均 exit 0（val 82.74 / 82.43）。两条都不依赖 Sinkhorn 迭代。
 
+## 3.3 BURES 结果与夜间计划
+
+BURES（均值 + 协方差闭式匹配）四格已齐，HD 全部低于同格 split：
+
+| 宿主 / 数据集 | split Dice/ASSD/HD | BURES Dice/ASSD/HD |
+| --- | --- | --- |
+| R50 / SPARC | 90.729 / 0.1428 / 0.7215 | 90.830 / 0.1370 / 0.6300 |
+| R50 / Zhongnan | 92.346 / 0.1196 / 0.5228 | 92.190 / 0.1220 / 0.5100 |
+| U-Net / SPARC | 90.319 / 0.1493 / 0.7688 | 90.240 / 0.1490 / 0.7000 |
+| U-Net / Zhongnan | 91.552 / 0.1318 / 0.5618 | 91.780 / 0.1280 / 0.5300 |
+
+机制单测显示协方差项占主导（0.0334 vs 均值项 0.0011），因此夜间加跑均值/协方差消融。
+
+夜间队列（16 臂，[overnight_bures_20261203.csv](file:///E:/mkl/code/python_code/carotid-artery/scripts/manifests/overnight_bures_20261203.csv)）：
+
+1. BURES 消融：mean / cov 各一臂
+2. 权重敏感性：w=1.5 / 6
+3. 采样敏感性：k=512
+4. 去 split：BURES 单独挂 R50
+5. 公平经典基线：UNet++ + 深监督、DeepLabv3+ OS8
+6. BURES 多 seed：317 / 1029 × 四格
+
+前 8 臂约 02:00 收口，后 8 臂约 05:20 收口，其余为缓冲。
+
 ## 4. 下一步：半松弛 OT（OTBLSB）
 
 UOT 的问题：两侧边缘同时放松后，"丢弃质量"比重测便宜，梯度消失。半松弛 OT 只放松预测侧、GT 侧保持硬约束：

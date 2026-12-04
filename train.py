@@ -305,6 +305,25 @@ parser.add_argument('--bures_w', type=float, default=3.0,
                     help='bures 边界均值+协方差损失的权重（初始约为主损失 8%）')
 parser.add_argument('--mw_w', type=float, default=0.5,
                     help='mw1（max-sliced Wasserstein）边界损失的权重（初始约为主损失 5%）')
+parser.add_argument('--bures_mode', type=str, default='both',
+                    choices=['both', 'mean', 'cov'],
+                    help='bures 消融：both=均值+协方差，mean/cov 单开')
+parser.add_argument('--unetpp_ds', type=int, default=0,
+                    help='UNet++ 是否启用论文的深度监督（0/1）')
+parser.add_argument('--deeplab_os', type=int, default=16,
+                    help='DeepLabv3+ 的 output stride（16 或 8）')
+parser.add_argument('--biou_w', type=float, default=0.0,
+                    help='Boundary IoU 损失的叠加权重（0 表示不用）')
+parser.add_argument('--biou_band', type=int, default=3,
+                    help='Boundary IoU 的边界带宽（像素）')
+parser.add_argument('--curv_w', type=float, default=0.0,
+                    help='level-set 曲率正则的叠加权重')
+parser.add_argument('--norm_w', type=float, default=0.0,
+                    help='边界法向一致性损失的叠加权重')
+parser.add_argument('--sp_w', type=float, default=0.0,
+                    help='星凸/极坐标径向损失的叠加权重')
+parser.add_argument('--sc_w', type=float, default=0.0,
+                    help='星凸投影损失（可微形状约束）的叠加权重')
 parser.add_argument('--ac_w', type=float, default=0.1,
                     help='actcont 周长/面积项的权重（初始约为主损失的 8%%）')
 parser.add_argument('--otbl_cost', type=str, default='clamp', choices=['clamp', 'soft'],
@@ -1514,11 +1533,13 @@ if __name__ == "__main__":
     elif args.arch == 'unetpp':
         # Zhou et al. 2018 UNet++：5 尺度嵌套密集跳连，只输出最终 logits
         from networks.unetpp import UNetPP
-        net = UNetPP(in_channels=1, num_classes=args.num_classes).cuda()
+        net = UNetPP(in_channels=1, num_classes=args.num_classes,
+                     ds=bool(args.unetpp_ds)).cuda()
     elif args.arch == 'deeplabv3p':
         # TorchVision DeepLabv3+（ResNet50 + ASPP，ImageNet 预训练主干）
         from networks.deeplabv3p import DeepLabV3Plus
-        net = DeepLabV3Plus(in_channels=1, num_classes=args.num_classes).cuda()
+        net = DeepLabV3Plus(in_channels=1, num_classes=args.num_classes,
+                            output_stride=int(args.deeplab_os)).cuda()
     elif args.fusion != 'none':
         from networks.wavelet_model import WaveletTransUNet
         net = WaveletTransUNet(config_vit, img_size=args.img_size,

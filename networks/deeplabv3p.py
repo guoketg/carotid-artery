@@ -22,18 +22,21 @@ from torchvision.models.segmentation.deeplabv3 import ASPP
 class DeepLabV3Plus(nn.Module):
     """DeepLabv3+ 单输入单输出：输入 (B,1,H,W) → logits (B,num_classes,H,W)。"""
 
-    def __init__(self, in_channels=1, num_classes=2, pretrained=True):
+    def __init__(self, in_channels=1, num_classes=2, pretrained=True,
+                 output_stride=16):
         super().__init__()
         got_pretrained = bool(pretrained)
+        os_ = int(output_stride)
+        dil = [False, False, True] if os_ == 16 else [False, True, True]
         try:
             weights = ResNet50_Weights.IMAGENET1K_V2 if pretrained else None
-            bb = resnet50(weights=weights, replace_stride_with_dilation=[False, False, True])
+            bb = resnet50(weights=weights, replace_stride_with_dilation=dil)
         except Exception as exc:  # 预训练权重下载失败：回退随机主干，不中断训练
             if not pretrained:
                 raise
             print("[deeplabv3p] WARNING: ImageNet 主干权重加载失败（%r），"
                   "回退到随机初始化" % (exc,))
-            bb = resnet50(weights=None, replace_stride_with_dilation=[False, False, True])
+            bb = resnet50(weights=None, replace_stride_with_dilation=dil)
             got_pretrained = False
 
         # 单通道 stem：均值化复制预训练 RGB conv1 权重

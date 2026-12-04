@@ -495,10 +495,12 @@ def _boundary_points(logits, label, k=256, spacing_yx=1.0):
     return _coords(ip), aw, _coords(ig), bw, bg
 
 
-def boundary_bures_loss(logits, label, k=256, spacing_yx=1.0, reg=1e-4):
+def boundary_bures_loss(logits, label, k=256, spacing_yx=1.0, reg=1e-4,
+                        mode='both'):
     """Bures-Wasserstein（高斯 OT，2026-12-03）：匹配边界点集的均值与协方差。
 
     闭式解，无 Sinkhorn 迭代；均值项管整体偏移，协方差项管形状/尺度。
+    mode='mean'/'cov' 用于机制消融。
     """
     p, a, g, b, bg = _boundary_points(logits, label, k=k, spacing_yx=spacing_yx)
     mp = (a.unsqueeze(-1) * p).sum(dim=1)
@@ -520,7 +522,12 @@ def boundary_bures_loss(logits, label, k=256, spacing_yx=1.0, reg=1e-4):
                   + cg.diagonal(dim1=-2, dim2=-1).sum(-1)
                   - 2.0 * ev_m.sqrt().sum(-1))
     mean_term = ((mp - mg) ** 2).sum(-1)
-    loss = mean_term + trace_term
+    if mode == 'mean':
+        loss = mean_term
+    elif mode == 'cov':
+        loss = trace_term
+    else:
+        loss = mean_term + trace_term
     valid = (bg.flatten(1).sum(dim=1) > 0).float()
     return (loss * valid).sum() / valid.sum().clamp(min=1.0)
 
@@ -558,6 +565,152 @@ def boundary_maxsliced_loss(logits, label, k=256, spacing_yx=1.0,
     per_dir = (qp - qg).abs().mean(dim=-1)  # (B,D)
     loss = per_dir.max(dim=-1).values
     valid = (bg.flatten(1).sum(dim=1) > 0).float()
+    return (loss * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def _sobel_grad(x):
+    """单通道图的 Sobel 梯度 (gx, gy)，输入 (B,1,H,W)。"""
+    kx = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]],
+                      device=x.device).view(1, 1, 3, 3) / 8.0
+    ky = kx.transpose(-1, -2)
+    return F.conv2d(x, kx, padding=1), F.conv2d(x, ky, padding=1)
+
+
+def boundary_iou_loss(logits, label, band=3):
+    """Boundary IoU（2026-12-03）：只在 GT 边界带内计算软 IoU。
+
+    论文：Cheng et al., CVPR 2021。把监督集中到边界带，内部大面积正确像素不稀释梯度。
+    """
+    prob, gt = _prob_gt_binary(logits, label)
+    bg = _soft_boundary_map(gt)
+    k = 2 * int(band) + 1
+    band_mask = (F.max_pool2d(bg, kernel_size=k, stride=1, padding=int(band)) > 0).float()
+    p = prob * band_mask
+    g = gt * band_mask
+    inter = (p * g).sum(dim=(1, 2, 3))
+    union = (p + g - p * g).sum(dim=(1, 2, 3))
+    loss = 1.0 - (inter + 1.0) / (union + 1.0)
+    valid = (bg.flatten(1).sum(dim=1) > 0).float()
+    return (loss * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def curvature_loss(logits, label, eps=1e-6):
+    """Level-set 曲率正则（2026-12-03）：罚预测边界的高曲率。
+
+    近似 κ = div(∇u/|∇u|)，只用预测概率，不需要 GT；用于抑制锯齿与细小岛。
+    参考：HDNeXt (ACCV 2024) 的曲率项、颈动脉超声的 curvature 代价项。
+    """
+    prob, gt = _prob_gt_binary(logits, label)
+    b = _soft_boundary_map(prob)
+    w = b / b.sum(dim=(1, 2, 3), keepdim=True).clamp(min=1e-6)
+    gx, gy = _sobel_grad(prob)
+    mag = torch.sqrt(gx * gx + gy * gy + eps)
+    nx, ny = gx / mag, gy / mag
+    dnx, dny = _sobel_grad(nx)[0], _sobel_grad(ny)[1]
+    kappa = dnx + dny
+    loss = (kappa.abs() * w).sum(dim=(1, 2, 3))
+    valid = (b.flatten(1).sum(dim=1) > 0).float()
+    return (loss * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def normal_consistency_loss(logits, label, eps=1e-6):
+    """边界法向一致性（2026-12-03）：在 GT 边界上对齐预测/GT 的边界法向。"""
+    prob, gt = _prob_gt_binary(logits, label)
+    bg = _soft_boundary_map(gt)
+    gx, gy = _sobel_grad(gt)
+    mg = torch.sqrt(gx * gx + gy * gy + eps)
+    ngx, ngy = gx / mg, gy / mg
+    px, py = _sobel_grad(prob)
+    mp = torch.sqrt(px * px + py * py + eps)
+    npx, npy = px / mp, py / mp
+    cos = (npx * ngx + npy * ngy).abs()
+    w = bg / bg.sum(dim=(1, 2, 3), keepdim=True).clamp(min=1e-6)
+    loss = ((1.0 - cos) * w).sum(dim=(1, 2, 3))
+    valid = (bg.flatten(1).sum(dim=1) > 0).float()
+    return (loss * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def star_polar_loss(logits, label, rays=72, samples=64, temp=20.0):
+    """星凸/极坐标径向损失（2026-12-03）。
+
+    以 GT 质心为极点，沿 72 条射线采样边界响应，用 soft-argmax 求预测与 GT 的
+    边界半径 r(θ)，罚 |r_pred−r_gt|。颈动脉近似星凸；该损失约束单闭合轮廓。
+    """
+    prob, gt = _prob_gt_binary(logits, label)
+    b, _, h, w = prob.shape
+    dev = prob.device
+    ys = torch.arange(h, device=dev, dtype=prob.dtype).view(1, h, 1)
+    xs = torch.arange(w, device=dev, dtype=prob.dtype).view(1, 1, w)
+    denom = gt.sum(dim=(1, 2, 3)).clamp(min=1.0)
+    cy = (gt * ys).sum(dim=(1, 2, 3)) / denom   # (B,)
+    cx = (gt * xs).sum(dim=(1, 2, 3)) / denom
+    rmax = 0.5 * math.sqrt(float(h * h + w * w))
+    ang = torch.linspace(0.0, 2.0 * math.pi, int(rays) + 1, device=dev)[:-1]
+    rr = torch.linspace(0.0, 1.0, int(samples), device=dev)  # 归一化半径
+    px = cx.view(-1, 1, 1) + rr.view(1, 1, -1) * rmax * torch.cos(ang).view(1, -1, 1)
+    py = cy.view(-1, 1, 1) + rr.view(1, 1, -1) * rmax * torch.sin(ang).view(1, -1, 1)
+    gx_n = 2.0 * (px + 0.5) / float(w) - 1.0
+    gy_n = 2.0 * (py + 0.5) / float(h) - 1.0
+    grid = torch.stack([gx_n, gy_n], dim=-1)  # (B,rays,samples,2)
+
+    def _radius(m):
+        bm = _soft_boundary_map(m)
+        s = F.grid_sample(bm, grid, mode='bilinear', align_corners=False).squeeze(1)
+        a = torch.softmax(s * float(temp), dim=-1)
+        return (a * rr.view(1, 1, -1)).sum(dim=-1)  # (B,rays)
+
+    rp = _radius(prob)
+    rg = _radius(gt)
+    loss = (rp - rg).abs().mean(dim=-1)
+    valid = (gt.flatten(1).sum(dim=1) > 0).float()
+    return (loss * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def star_convex_projection_loss(logits, label, rays=72, samples=64,
+                                temp=20.0, tau=0.1):
+    """星凸投影损失（2026-12-04）。
+
+    先用 soft-argmax 求预测的径向 profile r(θ)，再把每个像素按 (r,θ) 判定是否落在
+    星凸包内，惩罚包外的预测概率。等价于可微的星凸约束，用于压掉射线外的孤立岛。
+    这是论文径向头的简化版：不做多边形组装，只做形状约束。
+    """
+    prob, gt = _prob_gt_binary(logits, label)
+    b, _, h, w = prob.shape
+    dev = prob.device
+    ys = torch.arange(h, device=dev, dtype=prob.dtype).view(1, h, 1)
+    xs = torch.arange(w, device=dev, dtype=prob.dtype).view(1, 1, w)
+    denom = gt.sum(dim=(1, 2, 3)).clamp(min=1.0)
+    cy = (gt * ys).sum(dim=(1, 2, 3)) / denom
+    cx = (gt * xs).sum(dim=(1, 2, 3)) / denom
+    rmax = 0.5 * math.sqrt(float(h * h + w * w))
+
+    ang = torch.linspace(0.0, 2.0 * math.pi, int(rays) + 1, device=dev)[:-1]
+    rr = torch.linspace(0.0, 1.0, int(samples), device=dev)
+    px = cx.view(-1, 1, 1) + rr.view(1, 1, -1) * rmax * torch.cos(ang).view(1, -1, 1)
+    py = cy.view(-1, 1, 1) + rr.view(1, 1, -1) * rmax * torch.sin(ang).view(1, -1, 1)
+    grid = torch.stack([2.0 * (px + 0.5) / float(w) - 1.0,
+                        2.0 * (py + 0.5) / float(h) - 1.0], dim=-1)
+    bm = _soft_boundary_map(prob)
+    s = F.grid_sample(bm, grid, mode='bilinear', align_corners=False).squeeze(1)
+    rp = (torch.softmax(s * float(temp), dim=-1) * rr.view(1, 1, -1)).sum(dim=-1)
+
+    dy = ys - cy.view(-1, 1, 1)
+    dx = xs - cx.view(-1, 1, 1)
+    rad = torch.sqrt(dx * dx + dy * dy + 1e-6) / rmax
+    theta = torch.remainder(torch.atan2(dy, dx), 2.0 * math.pi)
+    idx = theta / (2.0 * math.pi) * float(rays)
+    i0 = torch.floor(idx).long() % int(rays)
+    frac = idx - torch.floor(idx)
+    i1 = (i0 + 1) % int(rays)
+    flat0 = i0.reshape(b, -1)
+    flat1 = i1.reshape(b, -1)
+    g0 = rp.gather(1, flat0).reshape(b, 1, h, w)
+    g1 = rp.gather(1, flat1).reshape(b, 1, h, w)
+    r_theta = (1.0 - frac) * g0 + frac * g1
+    mask = torch.sigmoid((r_theta - rad) / float(tau))
+    p = prob
+    loss = (p * (1.0 - mask)).sum(dim=(1, 2, 3)) / p.sum(dim=(1, 2, 3)).clamp(min=1.0)
+    valid = (gt.flatten(1).sum(dim=1) > 0).float()
     return (loss * valid).sum() / valid.sum().clamp(min=1.0)
 
 
