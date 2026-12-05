@@ -216,7 +216,7 @@ def _edt_to_foreground(mask_bool, empty_value=0.0, spacing=(1.0, 1.0)):
 
 
 def _rhd_topk(prob, gt, term='sym', k=64, tau=0.5, scale=16.0, eps=1e-6,
-              shape='linear', cap=32.0, spacing_yx=1.0):
+              shape='linear', cap=32.0, spacing_yx=1.0, return_per=False):
     """RHD 的 top-k 剖面（2026-11-30）：漏检侧与错检侧**各自**取最远 k 个像素。
 
     与 mean / tail 三个剖面的根本差别是**分母**：
@@ -299,6 +299,8 @@ def _rhd_topk(prob, gt, term='sym', k=64, tau=0.5, scale=16.0, eps=1e-6,
     fn = _side(d_pred, fn_mask, 1.0 - p1)
     per = 0.5 * (fp + fn) if term == 'sym' else torch.maximum(fp, fn)
     valid = (gtb.reshape(b, -1).sum(dim=1) > 0).float()
+    if return_per:
+        return per * valid
     return (per * valid).sum() / valid.sum().clamp(min=1.0)
 
 
@@ -568,6 +570,249 @@ def boundary_maxsliced_loss(logits, label, k=256, spacing_yx=1.0,
     return (loss * valid).sum() / valid.sum().clamp(min=1.0)
 
 
+def boundary_chamfer_loss(logits, label, k=256, spacing_yx=1.0, mode='sum',
+                          tau=0.0):
+    """Chamfer 距离（边界点集双向最近邻匹配，非 OT，2026-12-04）。
+
+    与 OTBL 的区别：不做质量搬运、不施加边缘约束，只做最近邻匹配。
+    d(P→G) 罚预测边界点远离 GT 边界（压假阳岛），d(G→P) 罚 GT 漏检边界。
+    文献：Fan et al., CVPR 2017；Achlioptas et al., ICML 2018。
+    mode: sum = d(P→G)+d(G→P)（经典 CD）；max = 两侧取最大（更贴 HD）；
+          p2g / g2p = 单边消融。
+    tau: 可选距离截断（归一化坐标），0 表示不截断。
+    """
+    p, a, g, b, bg = _boundary_points(logits, label, k=k, spacing_yx=spacing_yx)
+    C = torch.cdist(p, g)
+    if float(tau) > 0:
+        C = C.clamp(max=float(tau))
+    d_pg = (a * C.min(dim=2).values).sum(dim=1)
+    d_gp = (b * C.min(dim=1).values).sum(dim=1)
+    if mode == 'p2g':
+        loss = d_pg
+    elif mode == 'g2p':
+        loss = d_gp
+    elif mode == 'max':
+        loss = torch.maximum(d_pg, d_gp)
+    elif mode == 'sum':
+        loss = d_pg + d_gp
+    else:
+        raise ValueError('未知 chamfer mode %r' % (mode,))
+    valid = (bg.flatten(1).sum(dim=1) > 0).float()
+    return (loss * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def boundary_cpd_loss(logits, label, k=256, spacing_yx=1.0, sigma=0.05,
+                      outlier=0.1, mode='sym'):
+    """Coherent Point Drift（GMM 概率点集配准，非 OT，2026-12-04）。
+
+    把 GT 边界点看作以预测边界点为高斯中心的 GMM 采样，最小化负对数似然：
+        -log [ (1-w)·mean_m N(x|y_m, σ²I) + w·U ]
+    梯度是软最近邻（后验责任）加权，不做质量搬运/边缘约束（区别于 Sinkhorn OT）。
+    outlier 为均匀背景权重，避免 σ 很小时远处点把 NLL 拉爆。
+    文献：Myronenko & Song, "Point Set Registration: Coherent Point Drift", TPAMI 2010。
+    mode: sym = 双向平均；p2g / g2p = 单边消融。
+    """
+    p, a, g, b, bg = _boundary_points(logits, label, k=k, spacing_yx=spacing_yx)
+    s2 = max(float(sigma) ** 2, 1e-12)
+    log_peak = -math.log(2.0 * math.pi * s2)
+
+    def _nll(src, sw, dst, dw):
+        # src 为被建模点集，dst 为高斯中心；dw 为高斯分量权重
+        d2 = torch.cdist(dst, src).pow(2)
+        log_comp = -d2 / (2.0 * s2)
+        log_w = torch.log(dw.clamp(min=1e-12)).unsqueeze(1)
+        log_emp = torch.logsumexp(log_w + log_comp, dim=1) + log_peak
+        log_uni = torch.full_like(log_emp, math.log(max(float(outlier), 1e-12)))
+        log_in = math.log(max(1.0 - float(outlier), 1e-12))
+        mix = torch.logaddexp(log_in + log_emp, log_uni)
+        # 减去「完全重合」时的参考密度，使损失在 0 附近起算（只改变常数，不改梯度）
+        mix = mix - (log_peak + log_in)
+        return -(sw * mix).sum(dim=1) / sw.sum(dim=1).clamp(min=1e-6)
+
+    d_pg = _nll(g, b, p, a)  # GT 点由预测点解释（漏检）
+    d_gp = _nll(p, a, g, b)  # 预测点由 GT 点解释（假阳）
+    if mode == 'p2g':
+        loss = d_pg
+    elif mode == 'g2p':
+        loss = d_gp
+    elif mode == 'sym':
+        loss = 0.5 * (d_pg + d_gp)
+    else:
+        raise ValueError('未知 cpd mode %r' % (mode,))
+    valid = (bg.flatten(1).sum(dim=1) > 0).float()
+    return (loss * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def _geodesic_from_seeds(cost, seeds):
+    """从种子点出发的测地距离（skimage MCP_Geometric，2D）。
+
+    cost 为逐像素步代价（须 > 0），邻域 8 连通；等价于 GeodisTK/FastGeodis 的
+    raster-scan 测地距离（SiNGR 官方实现用的是后者，两者都是同一图上的
+    「代价加权最短路径」，本机没有 C++ 编译器时用前者复现）。
+    """
+    from skimage.graph import MCP_Geometric
+    starts = np.argwhere(seeds)
+    mcp = MCP_Geometric(np.ascontiguousarray(cost, dtype=np.float64),
+                        fully_connected=False)
+    cum, _ = mcp.find_costs(list(map(tuple, starts)))
+    return cum.astype(np.float32)
+
+
+def signed_geodesic_map(label, image, margin=0.5, lamb=0.5):
+    """SiNGR（MICCAI 2024）的监督目标：有符号归一化测地变换图（2D 版）。
+
+    按官方 geodesic_map.get_SGC_distance + geodesic_transform.transform_geo_dist
+    （label_name='fast_sgc_margin'）逐条复现：
+      1) 种子 = GT 掩膜的 Canny 轮廓；
+      2) gd   = 以「1 + λ|∇I|」为步代价的测地距离（图像感知）；
+      3) gd0  = 同样子、λ=0（纯几何距离），roi = {gd0 ≤ max gd0(前景内)}；
+      4) roi 外填 max_bg（roi∩背景 上 gd 的最大值），背景取负 → 有符号；
+      5) 前景/背景分别按前景内最大 gd 归一，再压 margin：前景 [0.5,1]、背景 [-1,-0.5]。
+    返回 (B,H,W) float32，GT 为空的样本整图为 -1（与官方 transform 一致）。
+    """
+    from skimage.feature import canny
+    from skimage.morphology import binary_erosion
+
+    gtn = (label.detach().cpu().numpy() > 0)
+    if gtn.ndim == 4:
+        gtn = gtn[:, 0]
+    imgn = image.detach().cpu().numpy()
+    if imgn.ndim == 4:
+        imgn = imgn[:, 0]
+    out = np.full(gtn.shape, -1.0, dtype=np.float32)
+    for i in range(gtn.shape[0]):
+        m = gtn[i]
+        if not m.any():
+            continue
+        img = imgn[i].astype(np.float32)
+        img = (img - img.min()) / (img.max() - img.min() + 1e-8)
+        seeds = canny(m.astype(np.float32), sigma=1.0)
+        if not seeds.any():
+            seeds = m & ~binary_erosion(m)
+        gy, gx = np.gradient(img)
+        cost = 1.0 + float(lamb) * np.hypot(gy, gx)
+        gd = _geodesic_from_seeds(cost, seeds)
+        gd0 = _geodesic_from_seeds(np.ones_like(cost), seeds)
+        roi = gd0 <= gd0[m].max()
+        s = gd.copy()
+        bg = ~m
+        max_bg = s[roi & bg].max() if (roi & bg).any() else 0.0
+        s[~roi] = max_bg
+        s[bg] = -s[bg]
+        # transform_geo_dist（fast_sgc_margin）
+        s[m] = np.clip(s[m], 0.0, None)
+        s[bg] = np.clip(s[bg], None, 0.0)
+        fg_max = float(s[m].max())
+        s[bg] = np.clip(s[bg], -fg_max, None)
+        s[m] = s[m] / (fg_max + 1e-8)
+        s[bg] = s[bg] / (fg_max + 1e-8)
+        s[m] = s[m] * (1.0 - float(margin)) + float(margin)
+        s[bg] = s[bg] * (1.0 - float(margin)) - float(margin)
+        out[i] = np.clip(s, -1.0, 1.0)
+    return torch.from_numpy(out)
+
+
+def singr_loss_parts(out, label, image, alpha=2.0, beta=1.0, margin=0.5,
+                     lamb=0.5):
+    """SiNGR 的 SignedFocalLoss（MICCAI 2024，官方参数 α=2、β=1、margin=0.5）。
+
+    pred = tanh(logit)，target = signed_geodesic_map；
+    w = α·|p−g|^β，同号时直接加权、异号时 clamp(min=1)（官方 use_opposite_sign）；
+    L = mean(|p−g|·detach(w))。
+    """
+    logit = out[:, 1] - out[:, 0]
+    pred = torch.tanh(logit)
+    gt = signed_geodesic_map(label, image, margin=margin, lamb=lamb).to(pred.device)
+    diff = (pred - gt).abs()
+    unsigned = diff.pow(float(beta)) * float(alpha)
+    same_sign = torch.sign(pred) * torch.sign(gt) > 0
+    weight = torch.where(same_sign, unsigned,
+                         torch.clamp(unsigned, min=1.0)).detach()
+    loss = (diff * weight).mean()
+    return loss, diff.mean()
+
+
+class NuPredictor(nn.Module):
+    """DNA-TLoss 的 NuPredictor（Front Med 2026）：三层 3×3 卷积 + 全局平均池化 + 两层 MLP。
+
+    输出每张图一个正标量 ν（Softplus），控制 Student's t 的尾部厚度：
+    ν 小 = 重尾（抗离群/标注噪声），ν 大 = 接近高斯（对误差更敏感）。
+    论文未给隐层通道数，这里取 16（MLP 隐层按论文取 32）。
+    """
+
+    def __init__(self, in_ch=1, hid=16, mlp_hid=32):
+        super(NuPredictor, self).__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_ch, hid, 3, 1, 1), nn.ReLU(inplace=True),
+            nn.Conv2d(hid, hid, 3, 1, 1), nn.ReLU(inplace=True),
+            nn.Conv2d(hid, hid, 3, 1, 1), nn.ReLU(inplace=True),
+        )
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.mlp = nn.Sequential(nn.Linear(hid, mlp_hid), nn.ReLU(inplace=True),
+                                 nn.Linear(mlp_hid, 1))
+
+    def forward(self, x):
+        z = self.pool(self.conv(x)).flatten(1)
+        # +0.1 只为避开 ν→0 的数值奇点，不改变 Softplus 的正性约束
+        return F.softplus(self.mlp(z)) + 0.1
+
+
+class DNATLoss(nn.Module):
+    """DNA-TLoss（Norouziazad et al., Frontiers in Medicine 2026）逐项复现。
+
+    L_s = mean_i [ -logΓ((ν+1)/2) + logΓ(ν/2) + ½log(πν) - ½λ_i
+                   + ((ν+1)/2)·log(1 + e^{λ_i}(p_i-y_i)²/ν) ]
+    L   = Σ_s w_s·L_s，s ∈ {1.0, 0.5, 0.25}，w = {1.0, 0.5, 0.3}
+
+    - ν：由 NuPredictor 从输入图预测，**逐样本**，与网络一起反传；
+    - λ：每个尺度一张可学习逐像素精度图（log-precision），初始化 0（单位精度）；
+    - 多尺度：概率图双线性缩放、GT 最近邻缩放，各尺度独立 λ。
+
+    与原文的两处实现差异（都会在 docs 里注明）：
+      1) 原文 Eq.(3) 按像素求和，量级随分辨率（224²≈5 万）变化，直接照搬会压过
+         其余损失；这里按像素取均值（对同一尺度只差常数因子，梯度方向不变）。
+      2) 原文的 10⁻⁶ 常数加在 log/exp 内部，这里同样加 eps；另把 λ 截断在 ±8，
+         防止 exp(λ) 溢出导致 NaN。
+    """
+
+    def __init__(self, size=224, scales=(1.0, 0.5, 0.25), weights=(1.0, 0.5, 0.3),
+                 eps=1e-6):
+        super(DNATLoss, self).__init__()
+        self.scales = tuple(float(s) for s in scales)
+        self.weights = tuple(float(w) for w in weights)
+        self.eps = float(eps)
+        self.nu_pred = NuPredictor(1)
+        self.lams = nn.ParameterList()
+        for s in self.scales:
+            h = max(1, int(round(float(size) * s)))
+            self.lams.append(nn.Parameter(torch.zeros(1, 1, h, h)))
+
+    def forward(self, out, label, image):
+        logit = out[:, 1] - out[:, 0]
+        prob = torch.sigmoid(logit).unsqueeze(1)
+        y = label.float()
+        if y.dim() == 3:
+            y = y.unsqueeze(1)
+        elif y.dim() == 4 and y.shape[1] != 1:
+            y = y[:, :1]
+        nu = self.nu_pred(image).view(-1, 1, 1, 1)
+        const = (-torch.lgamma((nu + 1.0) / 2.0) + torch.lgamma(nu / 2.0)
+                 + 0.5 * torch.log(math.pi * nu + self.eps))
+        total = 0.0
+        for i, w_s in enumerate(self.weights):
+            lam = self.lams[i]
+            h, w = lam.shape[-2:]
+            p_s = F.interpolate(prob, size=(h, w), mode='bilinear', align_corners=False)
+            y_s = F.interpolate(y, size=(h, w), mode='nearest')
+            lam = lam.clamp(-8.0, 8.0)
+            d2 = (p_s - y_s) ** 2
+            per = (const - 0.5 * lam
+                   + ((nu + 1.0) / 2.0)
+                   * torch.log1p(torch.exp(lam) * d2 / (nu + self.eps)))
+            total = total + w_s * per.mean()
+        return total, (prob - y).abs().mean()
+
+
 def _sobel_grad(x):
     """单通道图的 Sobel 梯度 (gx, gy)，输入 (B,1,H,W)。"""
     kx = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]],
@@ -611,6 +856,93 @@ def curvature_loss(logits, label, eps=1e-6):
     loss = (kappa.abs() * w).sum(dim=(1, 2, 3))
     valid = (b.flatten(1).sum(dim=1) > 0).float()
     return (loss * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def _fd_grad(u):
+    """中心差分梯度（replicate 边界），返回与 u 同尺寸的 (gx, gy)。"""
+    px = F.pad(u, (1, 1, 0, 0), mode='replicate')
+    py = F.pad(u, (0, 0, 1, 1), mode='replicate')
+    return (0.5 * (px[..., :, 2:] - px[..., :, :-2]),
+            0.5 * (py[..., 2:, :] - py[..., :-2, :]))
+
+
+def _fd_div(vx, vy):
+    """向量场 (vx, vy) 的散度，与 _fd_grad 用同一套中心差分。"""
+    gx, _ = _fd_grad(vx)
+    _, gy = _fd_grad(vy)
+    return gx + gy
+
+
+def hdnext_lcr_parts(out, image, sigma=3.0, lam1=1.0, lam2=1.0, eps=1e-3):
+    """HDNeXt（ACCV 2024, LNCS 15478）L_CR 的曲率项与区域拟合项。
+
+    原文 Eq.(7) 的能量泛函：min_u ∫ ψ(κ)|∇u|dx + μ·D(u, f)，其中 u 是水平集函数、
+    κ 是水平集曲线的曲率；R(·) 选 TSC（total squared curvature，Langer & Singer），
+    D(u, f) 选 RSF（Region-Scalable Fitting，Li et al. 2008）。原文 Eq.(8) 给出的是
+    该泛函的一阶最优性条件（ADMM + 增广拉格朗日）的残差形式，作者在仓库 README 里写
+    "Curvature-Region Loss ... one simple implementation version"，但公开仓库没有放出
+    损失代码，正文也没有给 μ、β、α、η、λ_i 的取值。因此这里按 Eq.(7) 的**能量形式**
+    直接实现（与残差形式极小化同一个泛函，且不需要引入未公开的乘子/步长），网络输出
+    的软掩膜作为水平集函数 u、原图作为 f：
+
+      曲率项  L_Curve = Σ(κ²·|∇u|) / Σ|∇u|，κ = div(∇u / |∇u|)
+              —— |∇u| 加权的平均平方曲率（TSC 的归一化离散形式，无量纲、与目标尺寸无关）
+      数据项  L_Data  = Σ[δ(φ)·(λ1·e1 − λ2·e2)] / Σδ(φ)，φ = 0.5 − u，δ 为标准正则化
+              Dirac（ε=1）；f1 = Kσ*(H·f)/(Kσ*H)、f2 = Kσ*((1−H)·f)/(Kσ*(1−H)) 为
+              局部内外均值，e1 = Kσ*(f−f1)²、e2 = Kσ*(f−f2)²（σ=3 为 RSF 默认核宽）。
+              δ(φ) 把数据项限制在轮廓上，对应 Eq.(8) 的 μδ(φ)[−λ1e1+λ2e2]。
+
+    与原文的差异（必须标注）：① 原文用 ADMM 残差平方 + 未公开的 μ/β/α/η/λ_i，这里按
+    Eq.(8) 的 δ(φ) 数据项 + Eq.(7) 的 TSC 曲率项直接组合（同一泛函，数值更稳）；
+    ② 曲率项做了 |∇u| 归一化，避免 224² 像素尺度下曲率量级（~1/R²）把该项压成背景噪声；
+    ③ RSF 的 ν(|∇f1|²+|∇f2|²) 平滑项未加（Eq.(8) 的残差里也没有它）。
+    返回 (l_curve, l_data)，两个标量都按 batch 平均，权重由调用方（--hd_w 等）给。
+    """
+    prob = torch.softmax(out, dim=1)[:, 1:2]
+    img = image.mean(dim=1, keepdim=True) if image.shape[1] > 1 else image
+    if img.shape[-2:] != prob.shape[-2:]:
+        img = F.interpolate(img, size=prob.shape[-2:], mode='bilinear', align_corners=False)
+
+    # 曲率项：先 3×3 均值平滑（replicate 边界；avg_pool 的零填充会造出假边界），
+    # 抑制单像素噪声把 (0/0) 放大成假曲率
+    k3 = torch.ones(1, 1, 3, 3, dtype=prob.dtype, device=prob.device) / 9.0
+    u = F.conv2d(F.pad(prob, (1, 1, 1, 1), mode='replicate'), k3)
+    gx, gy = _fd_grad(u)
+    gmag = torch.sqrt(gx * gx + gy * gy + eps * eps)
+    nx, ny = gx / gmag, gy / gmag
+    kappa = _fd_div(nx, ny)
+    l_curve = ((kappa * kappa * gmag).flatten(1).sum(dim=1)
+               / (gmag.flatten(1).sum(dim=1) + 1e-8)).mean()
+
+    # 区域拟合项：高斯核 Kσ 下的局部内外均值与拟合误差
+    rad = max(1, int(round(3.0 * float(sigma))))
+    coord = torch.arange(-rad, rad + 1, dtype=prob.dtype, device=prob.device)
+    k1 = torch.exp(-(coord * coord) / (2.0 * float(sigma) ** 2))
+    k1 = k1 / k1.sum()
+    ker = (k1[:, None] * k1[None, :])[None, None]
+
+    def _blur(x):
+        return F.conv2d(F.pad(x, (rad, rad, rad, rad), mode='replicate'), ker)
+
+    # RSF 的局部拟合误差在核中心 x 处取值：
+    #   e(x) = Kσ*(f−f_c)² = Kσ*(f²) − 2·f_c·(Kσ*f) + f_c²·(Kσ*1)
+    # 不能先对 f_c 做模糊（那是把空间变化的 f_c 混进核内，能量方向会反）。
+    Kf = _blur(img)
+    Kf2 = _blur(img * img)
+    K1 = _blur(torch.ones_like(img))
+    H = prob
+    f1 = _blur(H * img) / (_blur(H) + 1e-6)
+    f2 = _blur((1.0 - H) * img) / (_blur(1.0 - H) + 1e-6)
+    e1 = (Kf2 - 2.0 * f1 * Kf + f1 * f1 * K1).clamp_min(0.0)
+    e2 = (Kf2 - 2.0 * f2 * Kf + f2 * f2 * K1).clamp_min(0.0)
+    # 数据项按 Eq.(8) 的 δ(φ) 形式取在零水平集上。离散上用 coarea 公式
+    # δ(φ)|∇φ|dx = 轮廓测度，故以 |∇u| 作权重（等价于在最陡的边界带上取平均），
+    # 避免 ε 取 1 时 δ(0.5−u) 在整个 [0.05,0.95] 上几乎恒定、数据项退化成全图平均。
+    # 若写成整域 λ1e1H+λ2e2(1−H)，边界带两侧会被重复计权，能量反而不在真边界取极小；
+    # 逐像素的区域竞争力 (e1−e2) 只在轮廓上作用，才是原文 Eq.(8) 的机制。
+    l_data = ((gmag * (lam1 * e1 - lam2 * e2)).flatten(1).sum(dim=1)
+              / (gmag.flatten(1).sum(dim=1) + 1e-8)).mean()
+    return l_curve, l_data
 
 
 def normal_consistency_loss(logits, label, eps=1e-6):
@@ -817,7 +1149,8 @@ def surface_dice_loss(logits, label, tau=4.0, spacing_yx=1.0):
 def regional_hd_loss(logits, label, term='sym', iters=6, alpha=150.0, eps=1e-6,
                      gate_map=None, gate_gamma=0.0, profile='mean', p=4.0,
                      topk=64, topk_tau=0.5, topk_scale=16.0,
-                     topk_shape='linear', topk_cap=32.0, spacing_yx=1.0):
+                     topk_shape='linear', topk_cap=32.0, spacing_yx=1.0,
+                     return_per=False):
     """区域 Hausdorff 距离损失（#82，Guzzi et al., MLMI 2025）的 2D 实现。
 
     fp = <d+(G)>_{y}  ：预测前景里、离 GT 前景多远（extra 侧）
@@ -858,7 +1191,7 @@ def regional_hd_loss(logits, label, term='sym', iters=6, alpha=150.0, eps=1e-6,
         return _rhd_topk(prob, gt, term=term, k=int(topk), tau=float(topk_tau),
                          scale=float(topk_scale), eps=eps,
                          shape=str(topk_shape), cap=float(topk_cap),
-                         spacing_yx=float(spacing_yx))
+                         spacing_yx=float(spacing_yx), return_per=return_per)
 
     with torch.no_grad():
         dm_gt = positive_distance_map_2d(gt, iters)
@@ -913,6 +1246,8 @@ def regional_hd_loss(logits, label, term='sym', iters=6, alpha=150.0, eps=1e-6,
         raise ValueError('rhd term 必须是 sym / ah / h，收到 %r' % (term,))
 
     valid = (gt.sum(dim=axes) > 0).float()
+    if return_per:
+        return per * valid
     return (per * valid).sum() / valid.sum().clamp(min=1.0)
 
 
@@ -955,6 +1290,103 @@ class BoundaryLoss(nn.Module):
         gt = (label > 0).detach().cpu().numpy()
         phi = torch.from_numpy(np.stack([_signed_distance(g) for g in gt]))
         return (prob * phi.to(prob.device).float()).mean()
+
+
+def common_support_mask(prob, gt, thr=0.5):
+    """Marzola et al. (IEEE IUS 2023) 的公共支撑掩膜 M（原文 §III-B 式(3)）。
+
+    M 只在「GT 与预测在该列都至少有一个前景像素」的列为 1，其余为 0。
+    预测用硬阈值 prob > thr 二值化；掩膜本身 detach，只作加权、不回传梯度。
+    返回 (B,H,W) 的 0/1 浮点张量，可直接与逐像素 prob/gt 相乘。
+    """
+    if gt.dim() == 4:
+        gt = gt[:, 0]
+    with torch.no_grad():
+        gt_col = (gt > 0.5).any(dim=1)              # (B,W)
+        pr_col = (prob > float(thr)).any(dim=1)     # (B,W)
+        m = (gt_col & pr_col).float()
+    return m[:, None, :].expand(-1, gt.shape[1], -1)
+
+
+def generalized_dice_loss(prob, gt, mask=None, eps=1e-12):
+    """Generalized Dice（Marzola 式(1)–(2)）：逐类权重 w_k = 1 / (Σ_i T_ki)^2。
+
+    与常规 GDL 的两处一致化：
+      · 类权重按**整个 batch** 的前景/背景像素总数计算（原文：per batch）；
+      · mask 不为空时先对 T 与 P 同时乘 M，再做同一算式（原文 CDL 式(3)）。
+    输入 prob/gt 为 (B,H,W)（gt 的 (B,1,H,W) 会自动 squeeze），返回标量。
+    """
+    if gt.dim() == 4:
+        gt = gt[:, 0]
+    if mask is not None:
+        prob = prob * mask
+        gt = gt * mask
+    t1, p1 = gt, prob
+    t0, p0 = 1.0 - gt, 1.0 - prob
+    t_sum = torch.stack([t0.sum(), t1.sum()])
+    p_sum = torch.stack([p0.sum(), p1.sum()])
+    inter = torch.stack([(t0 * p0).sum(), (t1 * p1).sum()])
+    w = 1.0 / (t_sum * t_sum + eps)
+    return 1.0 - 2.0 * (w * inter).sum() / ((w * (t_sum + p_sum)).sum() + eps)
+
+
+def boundary_loss_common_support(prob, gt, mask=None):
+    """公共支撑 Kervadec 边界项（Marzola 式(4)，参考文献 [17]）。
+
+    L_B = mean(s_p · φ_G(p))，φ_G 为 GT 有符号距离（内部为负、外部为正），
+    再按公共支撑 M 逐像素加权。原文式(4) 的 PDF 抽取残缺（同时提到 Φ_G 与 Φ_P），
+    这里采用 [17] Kervadec 原式的 Φ_G 版本，并把 M 作用到被积函数上；
+    距离图沿用项目 BoundaryLoss 的归一化口径（按边长归一化到 ~[-0.5,0.5]）。
+
+    注意：Kervadec 项在正确预测时取负值。Marzola 的动态权重按「各项值占总损失的
+    份额 = P_i」反解权重（w_i = P_i·Tot/L_i），负损失会让权重变负、优化方向反转。
+    因此这里减去它的理论下界 mean(min(φ_G,0)·M)（只依赖 GT，是常数平移），
+    使三项都非负；梯度逐元素不变，最小点（完美预测）对应 0。
+    """
+    import numpy as np
+
+    gt_np = (gt.detach().cpu().numpy() > 0.5)
+    phi = torch.from_numpy(
+        np.stack([_signed_distance(g) for g in gt_np])
+    ).to(prob.device).float()
+    val = prob * phi
+    if mask is not None:
+        val = val * mask
+    # 下界：仅在 φ<0（GT 内部）时取 φ，再乘同一个 M
+    base = torch.minimum(phi, torch.zeros_like(phi))
+    if mask is not None:
+        base = base * mask
+    return val.mean() - base.mean()
+
+
+def marzola_loss_parts(logits, label, weights=(1.0, 1.0, 1.0)):
+    """Marzola et al. (IEEE IUS 2023) 三项损失：GDL / CDL / 公共支撑边界项。
+
+    返回 (total, l_gdl, l_cdl, l_bl)。total = Σ w_i · L_i，权重由调用方按
+    原文「epoch 开始时按当前损失值调整」的规则给出（见 trainer 的 marzola 分支）。
+
+    与原文的两处工程约束：
+      1. 若整批的公共支撑 M 为空（预测完全无前景），CDL/BL 会变成零梯度死锁，
+         此时退化为不加掩膜的 GDL/BL，保证训练能继续；原文未讨论该边界情况。
+      2. 原文伪代码写作 w_i = L_i · Tot · P_i，与正文「各项占总损失的相对份额 = P_i」
+         互相矛盾（量纲也不成立）。这里按正文实现：w_i = P_i · Tot / L_i，
+         使 w_i·L_i / total = P_i 精确成立。
+    """
+    prob = torch.softmax(logits, dim=1)[:, 1]
+    gt = (label > 0).float()
+    if gt.dim() == 4:
+        gt = gt[:, 0]
+    m = common_support_mask(prob, gt)
+    l_gdl = generalized_dice_loss(prob, gt)
+    if bool((m.sum() <= 0).item()):
+        l_cdl = l_gdl
+        l_bl = boundary_loss_common_support(prob, gt)
+    else:
+        l_cdl = generalized_dice_loss(prob, gt, mask=m)
+        l_bl = boundary_loss_common_support(prob, gt, mask=m)
+    w_gdl, w_cdl, w_bl = weights
+    total = w_gdl * l_gdl + w_cdl * l_cdl + w_bl * l_bl
+    return total, l_gdl, l_cdl, l_bl
 
 
 class SampleWeightedCEDice(nn.Module):

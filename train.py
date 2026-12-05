@@ -225,7 +225,8 @@ parser.add_argument('--loss', type=str, default='ce_dice',
                              'mom', 'bdice', 'farfp', 'bndsoft', 'cvartail', 'rhd', 'rhdcvar', 'sw',
                              'bce_dice', 'bce_dice_sum', 'bw_ce_dice', 'otbl',
                              'otblu', 'otblv', 'otblsb', 'otblhd', 'cahl', 'surfdice', 'mmd', 'actcont',
-                             'bures', 'mw1'],
+                             'bures', 'mw1', 'chamfer', 'cpd', 'singr', 'dna', 'hdnext',
+                             'marzola', 'tailcvar'],
                     help='ce_dice = 0.5CE+0.5Dice（§0 口径）；ce_dice46 = 论文 Eq.(14) 的 0.4CE+0.6Dice；'
                          'ce_dice_unc = Kendall 同方差不确定性加权 CE+Dice（初值等价 0.5/0.5，额外对照）；'
                          'weave5 = WeaveSeg Eq.(12) 五项损失 1.0Mask+0.5L_fg+0.5L_bg+0.3L_tri+1.0L_uncert；'
@@ -272,6 +273,18 @@ parser.add_argument('--hyb_p', type=float, default=1.0,
                     help='rhdcvar 的窗口内 tail 聚合阶数 p（1 = 误差区均距，越大越贴最远点）')
 parser.add_argument('--hyb_q', type=float, default=0.02,
                     help='rhdcvar 的窗口外 CVaR 分位数 q（0.02 ≈ 千像素级 top-k，避开 q=0.1 的边界稀释）')
+parser.add_argument('--tc_w_mean', type=float, default=0.5,
+                    help='tailcvar 的 per-case RHD 均值项权重（与历史 --rhd_w 0.5 对齐）')
+parser.add_argument('--tc_w_tail', type=float, default=1.0,
+                    help='tailcvar 的病例级 CVaR 尾部项权重（q=0.2 时 ≈ 对最差 20%% 病例额外加权）')
+parser.add_argument('--tc_q', type=float, default=0.2,
+                    help='tailcvar 的 CVaR 分位比例（0.2 = 最差 20%% 病例；1.0 退化为均值）')
+parser.add_argument('--tc_ema', type=float, default=0.9,
+                    help='tailcvar 的 per-case loss EMA 记忆系数（bs=8 时用跨 batch 记忆稳定尾部阈值）')
+parser.add_argument('--tc_warmup', type=int, default=10,
+                    help='tailcvar 的尾部项预热 epoch 数（前 N 轮只开均值项，避免早期尾部噪声）')
+parser.add_argument('--tc_iters', type=int, default=6,
+                    help='tailcvar 的 per-case RHD 距离剖面腐蚀步数 I（默认与 split+RHD 的 I6 对齐）')
 parser.add_argument('--rhd_term', type=str, default='sym', choices=['sym', 'ah', 'h'],
                     help='rhd 的组合方式（对应 #82 官方 LAHsymLoss / LAHLoss / LHLoss）：'
                          'sym = 两侧归一化距离能量的均值（论文主用）；'
@@ -302,12 +315,58 @@ parser.add_argument('--mmd_w', type=float, default=0.2,
 parser.add_argument('--mmd_sigma', type=float, default=0.1,
                     help='mmd 高斯核带宽（归一化坐标，0.1 约等于 32 像素）')
 parser.add_argument('--bures_w', type=float, default=3.0,
-                    help='bures 边界均值+协方差损失的权重（初始约为主损失 8%）')
+                    help='bures 边界均值+协方差损失的权重（初始约为主损失 8%%）')
 parser.add_argument('--mw_w', type=float, default=0.5,
-                    help='mw1（max-sliced Wasserstein）边界损失的权重（初始约为主损失 5%）')
+                    help='mw1（max-sliced Wasserstein）边界损失的权重（初始约为主损失 5%%）')
 parser.add_argument('--bures_mode', type=str, default='both',
                     choices=['both', 'mean', 'cov'],
                     help='bures 消融：both=均值+协方差，mean/cov 单开')
+parser.add_argument('--chamfer_w', type=float, default=3.0,
+                    help='chamfer 边界点集最近邻距离的权重（非 OT，2026-12-04）')
+parser.add_argument('--chamfer_mode', type=str, default='sum',
+                    choices=['sum', 'max', 'p2g', 'g2p'],
+                    help='chamfer 组合方式：sum=双向和（经典 CD）；max=两侧取最大（贴 HD）；'
+                         'p2g/g2p 单边消融')
+parser.add_argument('--chamfer_tau', type=float, default=0.0,
+                    help='chamfer 距离截断（归一化坐标，0=不截断）')
+parser.add_argument('--cpd_w', type=float, default=0.2,
+                    help='cpd（GMM 点集配准，非 OT）的权重')
+parser.add_argument('--cpd_sigma', type=float, default=0.05,
+                    help='cpd 高斯核带宽（归一化坐标，0.05 约 13 像素）')
+parser.add_argument('--cpd_outlier', type=float, default=0.1,
+                    help='cpd 均匀背景权重（防止远处点把 NLL 拉爆）')
+parser.add_argument('--cpd_mode', type=str, default='sym',
+                    choices=['sym', 'p2g', 'g2p'],
+                    help='cpd 方向：sym=双向平均；p2g/g2p 单边消融')
+parser.add_argument('--singr_alpha', type=float, default=2.0,
+                    help='SiNGR（MICCAI 2024）SignedFocalLoss 的 α，官方 2.0')
+parser.add_argument('--singr_beta', type=float, default=1.0,
+                    help='SiNGR SignedFocalLoss 的 β，官方 1.0')
+parser.add_argument('--singr_margin', type=float, default=0.5,
+                    help='SiNGR 目标图 margin（前景 [m,1]、背景 [-1,-m]），官方 0.5')
+parser.add_argument('--singr_lamb', type=float, default=0.5,
+                    help='SiNGR 测地代价 1+λ|∇I| 的 λ，官方 0.5')
+parser.add_argument('--hd_w', type=float, default=1.0,
+                    help='HDNeXt L_CR 相对 Dice/CE 的总权重。原文 Eq.(8) 三项等权（1/1/1），'
+                         '默认 1.0 对齐；μ/β/α/η/λ_i 未公开，内部两项由 --hd_curve_w/'
+                         '--hd_data_w 按梯度量级校准')
+parser.add_argument('--hd_curve_w', type=float, default=0.02,
+                    help='L_CR 内部曲率项（TSC）权重。实测（SPARC 训练切片、模拟预测）'
+                         '该归一化曲率项的梯度约为 BCE 的 6.9 倍，0.02 使其占约 10–15%%')
+parser.add_argument('--hd_data_w', type=float, default=1.0,
+                    help='L_CR 内部 RSF 区域拟合项权重。实测其梯度约为 BCE 的 9%%，'
+                         '默认 1.0 保持原式量级')
+parser.add_argument('--hd_sigma', type=float, default=3.0,
+                    help='RSF 高斯核 Kσ 的 σ（像素），原文默认 3')
+parser.add_argument('--hd_warmup', type=int, default=5,
+                    help='前 N 个 epoch 不加 L_CR（原文"预测稳定后再引入"，未给具体值）')
+parser.add_argument('--mz_mode', type=str, default='cdl', choices=['cdl', 'temporal'],
+                    help='Marzola（IEEE IUS 2023）：cdl = 只跑公共支撑 Dice（原文报告最优）；'
+                         'temporal = GDL→+CDL→+边界项 的动态权重全流程（原文报告劣于 CDL）')
+parser.add_argument('--mz_stage1', type=float, default=0.25,
+                    help='temporal 模式第一段（仅 GDL）占训练进度的比例；原文 20ep 的第 6 轮 = 0.25')
+parser.add_argument('--mz_stage2', type=float, default=0.50,
+                    help='temporal 模式第二段（GDL+CDL）的结束比例；原文第 11 轮 = 0.50')
 parser.add_argument('--unetpp_ds', type=int, default=0,
                     help='UNet++ 是否启用论文的深度监督（0/1）')
 parser.add_argument('--deeplab_os', type=int, default=16,
@@ -965,6 +1024,20 @@ if args.loss == 'rhdcvar' and not (0.0 < args.hyb_q <= 1.0):
     parser.error('--hyb_q 必须在 (0, 1] 内')
 if args.loss == 'rhdcvar' and args.hyb_p < 1.0:
     parser.error('--hyb_p 必须 >= 1（Lp 聚合的阶数）')
+if args.loss == 'tailcvar':
+    if args.tc_w_mean < 0 or args.tc_w_tail < 0:
+        parser.error('--tc_w_mean / --tc_w_tail 不能为负')
+    if not (0.0 < args.tc_q <= 1.0):
+        parser.error('--tc_q 必须在 (0, 1] 内')
+    if not (0.0 <= args.tc_ema < 1.0):
+        parser.error('--tc_ema 必须在 [0, 1) 内')
+    if args.tc_warmup < 0:
+        parser.error('--tc_warmup 不能为负')
+    if args.tc_iters < 1:
+        parser.error('--tc_iters 必须 >= 1')
+elif (args.tc_w_mean != 0.5 or args.tc_w_tail != 1.0 or args.tc_q != 0.2
+      or args.tc_ema != 0.9 or args.tc_warmup != 10 or args.tc_iters != 6):
+    parser.error('--tc_* 只在 --loss tailcvar 下生效，请同时给 --loss tailcvar')
 if getattr(args, 'rhd_gate', 0):
     if args.loss != 'rhd':
         parser.error('--rhd_gate 只在 --loss rhd 下生效（它改写的是区域 HD 项的权重图）')
@@ -992,6 +1065,11 @@ if args.loss == 'sw':
         parser.error('--loss sw 只接了 Carotid（权重表按颈动脉切片生成）')
 elif args.sw_mode:
     parser.error('--sw_mode 只在 --loss sw 时生效')
+if args.loss != 'marzola' and (args.mz_mode != 'cdl' or args.mz_stage1 != 0.25
+                               or args.mz_stage2 != 0.50):
+    parser.error('--mz_* 只在 --loss marzola 下生效，请同时给 --loss marzola')
+if args.loss == 'marzola' and not (0.0 < args.mz_stage1 < args.mz_stage2 < 1.0):
+    parser.error('--mz_stage1/--mz_stage2 必须满足 0 < s1 < s2 < 1')
 if args.wmren_ablate and args.arch != 'wmren':
     parser.error('--wmren_ablate 只接了 --arch wmren')
 if args.wmren_wave_op != 'haar':
@@ -1263,6 +1341,10 @@ if __name__ == "__main__":
                 snapshot_path += '_hybI%dP%sQ%sWin%sWfar%s' % (
                     args.hyb_iters, str(args.hyb_p).replace('.', 'p'),
                     args.hyb_q, args.hyb_w_in, args.hyb_w_far)
+            if args.loss == 'tailcvar':
+                snapshot_path += '_TCm%sWt%sQ%sE%sWU%dI%d' % (
+                    args.tc_w_mean, args.tc_w_tail, args.tc_q,
+                    args.tc_ema, args.tc_warmup, args.tc_iters)
             if args.loss == 'boundary' and args.bl_w != 5.0:
                 snapshot_path += '_B%s' % args.bl_w
             if args.loss == 'boundary' and getattr(args, 'bl_base', 'ce_dice') != 'ce_dice':
@@ -1277,6 +1359,13 @@ if __name__ == "__main__":
                 snapshot_path += '_T%dW%s' % (args.bdice_tau, args.bdice_w)
             if args.loss == 'sw':
                 snapshot_path += '_sw' + args.sw_mode
+            if args.loss == 'chamfer':
+                snapshot_path += '_M%sW%s' % (args.chamfer_mode, args.chamfer_w)
+                if args.chamfer_tau > 0:
+                    snapshot_path += '_T%s' % args.chamfer_tau
+            if args.loss == 'cpd':
+                snapshot_path += '_S%sW%sO%s' % (
+                    args.cpd_sigma, args.cpd_w, args.cpd_outlier)
         if args.arch in ('unet', 'wmren', 'fdfunet', 'unetpp', 'deeplabv3p'):
             if args.arch == 'unet' and args.unet_style == 'plain':
                 # 标准 U-Net 宿主单独分目录（残差版快照一律归 _unet，不互相覆盖）

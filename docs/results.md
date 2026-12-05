@@ -1113,3 +1113,51 @@ mom = `--loss mom --mom_w 1.0`；bdice = `--loss bdice --bdice_w 0.5 --bdice_tau
 读法：**在新协议上把 1.0/1.0 换回 0.5/0.5，只掉 0.34 Dice、HD 反升 0.04；损失权重不是 86.58→88.83 这 2.25 点的主因。** legacy 预处理再掉 0.40 Dice、HD 升 0.08；两项合计约 0.74 点，剩余约 1.5 点只能来自数据划分/选模、结构/容量或其他代码差。
 
 注意：`attr-a0-ctrl` 的 89.39 与主台账 a0 基线 88.83 差 0.56，属同批代码/版本偏移；但 ctrl vs cedice 是同代码单变量，损失权重的 Δ 仍可用。
+
+## 25. Bures+星凸 3-seed 复核（2026-12-05）
+
+配置：`scripts/manifests/bsp_3seed_20261205.csv`，12 臂 = {R50, U-Net} × {SPARC, Zhongnan} × seeds {42, 317, 1029}，FGR-Cross split 宿主、a0（100ep/bs8/lr1e-4）、`--loss bures --bures_w 3.0 --sp_w 0.2 --otbl_k 256 --otbl_spacing_yx 0.665`。对照为同一 split 协议的 3-seed 基线。
+
+| 宿主/库 | split Dice / ASSD / HD | BSP Dice / ASSD / HD | ΔDice / ΔASSD / ΔHD |
+| --- | --- | --- | --- |
+| R50 / SPARC | 90.61 / 0.144 / 0.691 | 90.42 / 0.148 / 0.693 | −0.19 / +0.004 / +0.003 |
+| R50 / Zhongnan | 92.20 / 0.122 / 0.514 | 92.22 / 0.122 / 0.513 | +0.02 / +0.000 / −0.001 |
+| U-Net / SPARC | 90.24 / 0.150 / 0.740 | 90.20 / 0.150 / 0.723 | −0.04 / 0.000 / −0.016 |
+| U-Net / Zhongnan | 91.75 / 0.129 / 0.554 | 91.74 / 0.129 / 0.553 | −0.01 / 0.000 / −0.001 |
+
+逐 seed HD（R50/SPARC）：BSP 0.66 / 0.70 / 0.72，split 0.7215 / 0.66 / 0.69——S42 的 −0.072 是「BSP 低点 + 基线高点」的一次交叉，其余两个 seed 方向反转。
+
+结论：4 网格 × 3 seed 上 |ΔHD| ≤ 0.017、|ΔDice| ≤ 0.19，全部在 seed 噪声内；Bures+星凸不成立，**OT/星凸轴正式关闭**。
+
+## 26. HDNeXt 3-seed 复核（2026-12-05）
+
+配置：`scripts/manifests/hdnext_3seed_20261205.csv`，4 臂 = R50 × {SPARC, Zhongnan} × seeds {317, 1029}，补上已有 S42 构成 3-seed；split 宿主、a0、`--loss hdnext --hd_w 1.0 --hd_curve_w 0.02 --hd_data_w 1.0 --hd_sigma 3.0 --hd_warmup 5`。
+
+| 宿主/库 | split Dice / ASSD / HD | HDNeXt Dice / ASSD / HD | ΔDice / ΔASSD / ΔHD |
+| --- | --- | --- | --- |
+| R50 / SPARC | 90.61 / 0.144 / 0.691 | 90.66 / 0.142 / 0.690 | +0.05 / −0.001 / −0.001 |
+| R50 / Zhongnan | 92.20 / 0.122 / 0.514 | 92.09 / 0.125 / 0.517 | −0.11 / +0.003 / +0.002 |
+
+逐 seed HD：SPARC 0.69 / 0.69 / 0.69（几乎不动），ZN 0.51 / 0.54 / 0.50。
+
+结论：HD 两项均在 ±0.003 内，Dice +0.05/−0.11，**HDNeXt 的单 seed 苗头（S42 −0.031）未复现，3-seed 归零**。至此 DNA、HDNeXt、Marzola、SiNGR 四篇正式论文的方法均未在本数据/协议下给出可复现增益。
+
+## 27. HD 尾部集中度诊断（2026-12-05）
+
+数据：9 个 split 基线的逐病例 `metrics.csv`（R50/U-Net × SPARC/Zhongnan × 可得 seeds），脚本 `scripts/analyze_hd_tail.py`。做法：按病例 HD 降序取 top-q，计算其对总 HD 质量的贡献，以及“oracle 修复 top-q 病例”后平均 HD 的下降。
+
+| 指标 | 9-run 均值 ± sd |
+| --- | --- |
+| top5% 病例占总 HD 质量 | 17.2% ± 2.4% |
+| top10% 病例占总 HD 质量 | **26.3% ± 2.4%** |
+| oracle 修 top10%（修到 0）的 ΔHD | **−0.16 ± 0.03** |
+| oracle 修 top10%（修到中位数）的 ΔHD | **−0.11 ± 0.03** |
+| oracle 修 top20%（修到 0）的 ΔHD | −0.25 ± 0.04 |
+| top10% HD 与 bottom10% Dice 的重叠 | 46.8% ± 7.3% |
+
+一致性：top10% 难例跨 seed 平均重叠 **61%**（随机约 10%），跨宿主（R50 vs U-Net）重叠 **52%**；Dice 与 HD 的 Spearman rho = −0.55 ± 0.04。
+
+结论：
+1. 尾部高度集中且**稳定**——26% 的 HD 质量压在 10% 的病例上，且这些病例跨 seed/跨宿主重复出现，不是种子噪声。
+2. 只修 top10% 就能把平均 HD 拉低 0.11–0.16，**足以跨过 −0.1 门槛**；上限存在。
+3. 但 Dice 只能识别约一半的难例，选择器是瓶颈——这正是“全局损失”失效的量化解释，也是选择性尾部修复（STR）的立论点。

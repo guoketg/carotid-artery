@@ -54,6 +54,35 @@ def bce_dice_sum_parts(out, label):
     return l_bce + l_dice, l_bce, l_dice
 
 
+def tail_cvar_case_loss(per, valid, cases, bank, q=0.2, ema=0.9):
+    """病例级 CVaR 聚合（Tail-CVaR 的核心，2026-12-05）。
+
+    per:   (B,) 逐病例距离剖面标量（可微）
+    valid: (B,) 非空 GT 掩码
+    cases: 当前 batch 的病例名
+    bank:  {case: per-case loss EMA}，跨 batch 稳定尾部阈值
+    返回 (l_mean, l_tail, bank)。梯度只经由当前 batch 中位于尾部的病例回传；
+    库内其它病例只参与确定 CVaR 分位阈值。
+    """
+    for i, c in enumerate(cases):
+        if float(valid[i]) == 0.0:
+            continue
+        v = float(per[i].detach())
+        old = bank.get(c, None)
+        bank[c] = v if old is None else ema * old + (1.0 - ema) * v
+    l_mean = (per * valid).sum() / valid.sum().clamp(min=1.0)
+    if not bank:
+        return l_mean, l_mean, bank
+    vals = torch.tensor(list(bank.values()), device=per.device, dtype=per.dtype)
+    kk = max(1, int(round(vals.numel() * q)))
+    eta = torch.topk(vals, kk).values.min()
+    mask = ((per.detach() >= eta) & (valid > 0)).float()
+    if float(mask.sum()) == 0.0:
+        mask = ((per.detach() >= per.detach().max()) & (valid > 0)).float()
+    l_tail = (per * mask).sum() / mask.sum().clamp(min=1.0)
+    return l_mean, l_tail, bank
+
+
 def rhdcvar_seg_loss_parts(out, label, w_in=0.65, w_far=0.07, iters=16, p=1.0, q=0.02):
     """`--loss rhdcvar` 的算式（2026-11-29，供冒烟逐位校验）。
 
@@ -495,6 +524,8 @@ def trainer_synapse(args, model, snapshot_path):
     dice_loss = DiceLoss(num_classes)
     use_domain_loss = bool(getattr(args, 'domain_loss', 0))
     loss_name = getattr(args, 'loss', 'ce_dice')
+    # 2026-12-05：病例级尾部风险的跨 batch 状态（当前 batch 的 case 名 + per-case EMA 记忆库）
+    tail_state = {'cases': None, 'bank': {}}
     aux_loss = None
     main_bl_w = float(getattr(args, 'main_bl_w', 0.0))
     main_bl = None
@@ -667,6 +698,41 @@ def trainer_synapse(args, model, snapshot_path):
             seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_rhd.detach())
             return (l_main + rhd_state['w'] * l_rhd), l_ce
         seg_loss.parts = None
+    elif loss_name == 'tailcvar':
+        # 病例级尾部风险（Tail-CVaR，2026-12-05）。像素级距离聚合已封口，这里换的是
+        # **聚合对象**：先把每个病例压成一个距离剖面标量，再对病例分布取 CVaR。
+        #   per_i = RHD sym（逐样本，mean 剖面，I=tc_iters）
+        #   L = BCE+Dice + w_mean·mean_i(per_i) + w_tail·CVaR_q({EMA_i})
+        # 阈值来自 per-case loss 的 EMA 记忆库：bs=8 时直接用 batch 分位太噪。
+        # 梯度只经由当前 batch 中位于尾部的病例回传；库内其它病例只参与定阈值。
+        from utils import regional_hd_loss
+        tc = tail_state
+        tc.update({
+            'w_mean': float(getattr(args, 'tc_w_mean', 0.5)),
+            'w_tail': float(getattr(args, 'tc_w_tail', 1.0)),
+            'q': float(getattr(args, 'tc_q', 0.2)),
+            'ema': float(getattr(args, 'tc_ema', 0.9)),
+            'warmup': int(getattr(args, 'tc_warmup', 10)),
+            'iters': int(getattr(args, 'tc_iters', 6)),
+        })
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            per = regional_hd_loss(out, label, term='sym', iters=tc['iters'],
+                                   profile='mean', return_per=True)
+            b = per.shape[0]
+            valid = (label.reshape(b, -1).sum(dim=1) > 0).float()
+            cases = tc['cases']
+            if cases is None or len(cases) != b:
+                cases = [str(i) for i in range(b)]
+            l_mean, l_tail, tc['bank'] = tail_cvar_case_loss(
+                per, valid, cases, tc['bank'], q=tc['q'], ema=tc['ema'])
+            s = 1.0 if tc['warmup'] <= 0 else min(1.0, epoch_num / float(tc['warmup']))
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(),
+                              l_mean.detach(), l_tail.detach())
+            return (l_main + tc['w_mean'] * l_mean
+                    + s * tc['w_tail'] * l_tail), l_ce
+        seg_loss.parts = None
     elif loss_name == 'rhdcvar':
         # 2026-11-29：按「距离轴」分工的 RHD × CVaR 融合。
         #   0 ~ I 像素  → RHD tail 剖面（p 次根聚合，两侧按误差区质量归一）
@@ -782,6 +848,40 @@ def trainer_synapse(args, model, snapshot_path):
                                        mode=bw_mode)
             seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_bw.detach())
             return l_main + bw_w * l_bw, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'chamfer':
+        # 2026-12-04：Chamfer 距离（非 OT 的点集最近邻匹配），双向平均/取最大。
+        from utils import boundary_chamfer_loss
+        cd_w = float(getattr(args, 'chamfer_w', 3.0))
+        cd_k = int(getattr(args, 'otbl_k', 256))
+        cd_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+        cd_mode = str(getattr(args, 'chamfer_mode', 'sum'))
+        cd_tau = float(getattr(args, 'chamfer_tau', 0.0))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_cd = boundary_chamfer_loss(out, label, k=cd_k, spacing_yx=cd_sy,
+                                         mode=cd_mode, tau=cd_tau)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_cd.detach())
+            return l_main + cd_w * l_cd, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'cpd':
+        # 2026-12-04：Coherent Point Drift（GMM 软最近邻配准，非 OT）。
+        from utils import boundary_cpd_loss
+        cpd_w = float(getattr(args, 'cpd_w', 0.2))
+        cpd_k = int(getattr(args, 'otbl_k', 256))
+        cpd_sy = float(getattr(args, 'otbl_spacing_yx', 1.0))
+        cpd_sigma = float(getattr(args, 'cpd_sigma', 0.05))
+        cpd_out = float(getattr(args, 'cpd_outlier', 0.1))
+        cpd_mode = str(getattr(args, 'cpd_mode', 'sym'))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_cpd = boundary_cpd_loss(out, label, k=cpd_k, spacing_yx=cpd_sy,
+                                      sigma=cpd_sigma, outlier=cpd_out,
+                                      mode=cpd_mode)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_cpd.detach())
+            return l_main + cpd_w * l_cpd, l_ce
         seg_loss.parts = None
     elif loss_name == 'mw1':
         # 2026-12-03：Max-sliced Wasserstein，取最差投影方向的 1D OT，直接对 HD 最坏方向。
@@ -970,6 +1070,83 @@ def trainer_synapse(args, model, snapshot_path):
         def seg_loss(out, label):
             """Kendall 同方差不确定性加权 CE+Dice（初始等价 0.5/0.5）。"""
             return aux_loss(out, label)
+    elif loss_name == 'dna':
+        # DNA-TLoss（Front Med 2026，正式发表）：Student's t NLL + 逐样本 ν + 逐像素 λ + 多尺度。
+        # ν/λ 都是可学习量，模块挂到 aux_loss 上以进入优化器；原图经 dna_state 注入。
+        from utils import DNATLoss
+        dna_loss = DNATLoss(size=int(getattr(args, 'img_size', 224))).cuda()
+        aux_loss = dna_loss
+        dna_state = {'img': None}
+
+        def seg_loss(out, label):
+            l, l_abs = dna_loss(out, label, dna_state['img'])
+            seg_loss.parts = (l_abs.detach(),)
+            return l, l_abs
+        seg_loss.parts = None
+    elif loss_name == 'singr':
+        # SiNGR（MICCAI 2024，正式发表）：GT 换成有符号归一化测地变换图，
+        # 对 tanh(logit) 做 signed focal 回归；官方超参 α=2、β=1、margin=0.5。
+        # 需要原图算测地图，与 sw 一样用可变容器从训练循环注入（seg_loss 签名共用）。
+        from utils import singr_loss_parts
+        singr_state = {'img': None}
+        sg_alpha = float(getattr(args, 'singr_alpha', 2.0))
+        sg_beta = float(getattr(args, 'singr_beta', 1.0))
+        sg_margin = float(getattr(args, 'singr_margin', 0.5))
+        sg_lamb = float(getattr(args, 'singr_lamb', 0.5))
+
+        def seg_loss(out, label):
+            l, l_abs = singr_loss_parts(out, label, singr_state['img'],
+                                        alpha=sg_alpha, beta=sg_beta,
+                                        margin=sg_margin, lamb=sg_lamb)
+            seg_loss.parts = (l.detach(), l_abs.detach())
+            return l, l_abs
+        seg_loss.parts = None
+    elif loss_name == 'hdnext':
+        # HDNeXt（ACCV 2024）L_CR = 曲率项（TSC）+ RSF 区域拟合项，叠在 A0 基础项上。
+        # 原图经 hd_state 注入（同 singr/dna）；--hd_warmup 之前 w=0，对应原文
+        # "先让网络产生稳定预测，再引入 L_CR"（原文未给具体 epoch 数，这里取 5）。
+        from utils import hdnext_lcr_parts
+        hd_state = {'img': None, 'w': 0.0,
+                    'warmup': int(getattr(args, 'hd_warmup', 5))}
+        hd_w = float(getattr(args, 'hd_w', 1.0))
+        hd_curve_w = float(getattr(args, 'hd_curve_w', 0.02))
+        hd_data_w = float(getattr(args, 'hd_data_w', 1.0))
+        hd_sigma = float(getattr(args, 'hd_sigma', 3.0))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_curve, l_data = hdnext_lcr_parts(out, hd_state['img'], sigma=hd_sigma)
+            l_cr = hd_curve_w * l_curve + hd_data_w * l_data
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_cr.detach())
+            return l_main + hd_state['w'] * l_cr, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'marzola':
+        # Marzola et al., IEEE IUS 2023：GDL + 公共支撑 Dice(CDL) + 公共支撑边界项(BL)。
+        # 原文为本任务的同域方法（颈动脉 IMC 超声），两项公共支撑都按「GT 与预测在该列
+        # 都有前景」定义。mz_mode=cdl 只跑论文报告最优的 CDL；temporal 复现其动态权重。
+        from utils import marzola_loss_parts
+        mz_mode = str(getattr(args, 'mz_mode', 'cdl'))
+        mz_state = {
+            'mode': mz_mode,
+            'stage': 1,
+            's1': float(getattr(args, 'mz_stage1', 0.25)),
+            's2': float(getattr(args, 'mz_stage2', 0.50)),
+            'w': (0.0, 1.0, 0.0) if mz_mode == 'cdl' else (1.0, 0.0, 0.0),
+            'sum': [0.0, 0.0, 0.0],
+            'n': 0,
+        }
+
+        def seg_loss(out, label):
+            total, l_gdl, l_cdl, l_bl = marzola_loss_parts(out, label,
+                                                          weights=mz_state['w'])
+            if mz_state['mode'] == 'temporal':
+                mz_state['sum'][0] += float(l_gdl.detach())
+                mz_state['sum'][1] += float(l_cdl.detach())
+                mz_state['sum'][2] += float(l_bl.detach())
+                mz_state['n'] += 1
+            seg_loss.parts = (l_gdl.detach(), l_cdl.detach(), l_bl.detach())
+            return total, l_gdl.detach()
+        seg_loss.parts = None
     elif loss_name == 'sw':
         from utils import SampleWeightedCEDice
         sw_loss = SampleWeightedCEDice(num_classes)
@@ -1049,12 +1226,48 @@ def trainer_synapse(args, model, snapshot_path):
                                                 rhd_state['w0'], rhd_state['w1'],
                                                 rhd_state['start'], rhd_state['frac'])
             logging.info('epoch %d rhd weight w_R=%.5f' % (epoch_num + 1, rhd_state['w']))
+        # HDNeXt：预热结束后再引入 L_CR（原文就是两阶段，先稳定预测再加损失）
+        if loss_name == 'hdnext':
+            hd_state['w'] = 0.0 if epoch_num < hd_state['warmup'] else hd_w
+        # Marzola 动态权重：原文在 epoch 开始时按上一轮的损失值把权重调到
+        # 「各项占总额的份额 = P_i」（w_i = P_i·Tot/L_i）。这里用上一 epoch 的
+        # 平均损失算，整轮固定；stage 按训练进度 fraction 切（原文 20ep 的第 6/11 轮
+        # 对应 25%/50%，本仓库 100ep 换算成同样的进度点）。
+        if loss_name == 'marzola' and mz_state['mode'] == 'temporal':
+            frac = float(epoch_num + 1) / max(1, max_epoch)
+            mz_state['stage'] = (1 if frac <= mz_state['s1']
+                                 else (2 if frac <= mz_state['s2'] else 3))
+            if mz_state['stage'] == 1:
+                mz_state['w'] = (1.0, 0.0, 0.0)
+            elif mz_state['n'] > 0:
+                means = [s / mz_state['n'] for s in mz_state['sum']]
+                p = (0.25, 0.75, 0.0) if mz_state['stage'] == 2 else (0.1, 0.2, 0.7)
+                active = [i for i, pi in enumerate(p) if pi > 0.0]
+                tot = sum(means[i] for i in active) + 1e-8
+                mz_state['w'] = tuple(
+                    min(pi * tot / (means[i] + 1e-8), 1e3) if pi > 0.0 else 0.0
+                    for i, pi in enumerate(p))
+                logging.info('epoch %d marzola stage %d weights: gdl %.3f cdl %.3f bl %.3f'
+                             '（上轮均值 %.4f/%.4f/%.4f）'
+                             % (epoch_num + 1, mz_state['stage'],
+                                mz_state['w'][0], mz_state['w'][1], mz_state['w'][2],
+                                means[0], means[1], means[2]))
+            mz_state['sum'] = [0.0, 0.0, 0.0]
+            mz_state['n'] = 0
         optimizer.zero_grad()
         for i_batch, sampled_batch in enumerate(trainloader):
             image_batch, label_batch = sampled_batch['image'], sampled_batch['label']
             image_batch, label_batch = image_batch.cuda(), label_batch.cuda()
             if loss_name == 'sw':
                 sw_state['w'] = sampled_batch['weight'].cuda()
+            if loss_name == 'singr':
+                singr_state['img'] = image_batch
+            if loss_name == 'dna':
+                dna_state['img'] = image_batch
+            if loss_name == 'hdnext':
+                hd_state['img'] = image_batch
+            if loss_name == 'tailcvar':
+                tail_state['cases'] = sampled_batch['case']
             outputs = model(image_batch)
             aux = None
             maps = None
@@ -1283,7 +1496,8 @@ def trainer_synapse(args, model, snapshot_path):
             if cons_state['l_cons'] is not None:
                 writer.add_scalar('info/loss_cons', cons_state['l_cons'], iter_num)
             rhd_parts = getattr(seg_loss, 'parts', None)
-            has_parts = loss_name in ('rhd', 'cvartail', 'mom', 'bdice', 'rhdcvar') and rhd_parts is not None
+            has_parts = loss_name in ('rhd', 'cvartail', 'mom', 'bdice', 'rhdcvar',
+                                      'chamfer', 'cpd', 'hdnext', 'tailcvar') and rhd_parts is not None
             if has_parts:
                 writer.add_scalar('info/loss_%s' % loss_name, rhd_parts[2], iter_num)
                 if len(rhd_parts) > 3:
@@ -1297,6 +1511,19 @@ def trainer_synapse(args, model, snapshot_path):
                     ', %s_ce %.4f, %s_dice %.4f, %s_term %.4f'
                     % (loss_name, rhd_parts[0].item(), loss_name, rhd_parts[1].item(),
                        loss_name, rhd_parts[2].item()))
+            if loss_name == 'tailcvar' and rhd_parts is not None:
+                writer.add_scalar('info/loss_tc_mean', rhd_parts[2], iter_num)
+                writer.add_scalar('info/loss_tc_tail', rhd_parts[3], iter_num)
+                parts_str = (', tc_ce %.4f, tc_dice %.4f, tc_mean %.4f, tc_tail %.4f'
+                             % (rhd_parts[0].item(), rhd_parts[1].item(),
+                                rhd_parts[2].item(), rhd_parts[3].item()))
+            if loss_name == 'marzola' and rhd_parts is not None:
+                writer.add_scalar('info/loss_gdl', rhd_parts[0], iter_num)
+                writer.add_scalar('info/loss_cdl', rhd_parts[1], iter_num)
+                writer.add_scalar('info/loss_bl', rhd_parts[2], iter_num)
+                parts_str = (', gdl %.4f, cdl %.4f, bl %.4f'
+                             % (rhd_parts[0].item(), rhd_parts[1].item(),
+                                rhd_parts[2].item()))
 
             logging.info('iteration %d : loss : %f, loss_ce: %f%s%s%s%s%s%s%s' % (
                 iter_num, loss.item(), loss_ce.item(),

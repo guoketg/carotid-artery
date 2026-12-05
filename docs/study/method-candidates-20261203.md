@@ -138,3 +138,65 @@
 - 有效：HD 相对同格 split 下降 ≥0.1，且 Dice 不低于 −0.3
 - 边缘：HD 下降 0.05–0.1，Dice 不降，可进 2×2 复核
 - 无效：HD 下降 <0.05 或 Dice 明显下降
+
+## 5. 非 OT 的点集到点集距离（2026-12-04）
+
+导师要求不能只停在 OT。OT 族（Sinkhorn / UOT / 半松弛 / Bures / max-sliced）的共同点是
+**带边缘约束的质量搬运**；下面两条只做最近邻/软指派，不做质量守恒，属于另一类集合距离。
+
+### 5.1 Chamfer Distance（CD）
+
+设预测边界点集 `P={p_i}`（质量 `a_i`）、GT 边界点集 `G={g_j}`（质量 `b_j`），
+`C_ij=||p_i-g_j||`，则
+
+```
+d(P→G) = Σ_i a_i · min_j C_ij      # 预测点离 GT 多远（压假阳岛）
+d(G→P) = Σ_j b_j · min_i C_ij      # GT 点离预测多远（压漏检）
+L_CD   = d(P→G) + d(G→P)           # 经典 CD；--chamfer_mode max 时取两者最大值
+```
+
+- 文献：Fan et al., *A Point Set Generation Network for 3D Object Reconstruction*, CVPR 2017；
+  Achlioptas et al., *Learning Representations and Generative Models for 3D Point Clouds*, ICML 2018。
+- 与 OT 的区别：每个点独立找最近邻，没有传输矩阵、没有边缘约束、没有 Sinkhorn 迭代。
+- 实现：复用 `_boundary_points` 的 top-k 边界采样（k=256，`spacing_yx=0.665`），
+  权重经边界响应回传；`--loss chamfer --chamfer_w 3.0 --chamfer_mode sum`。
+- 风险：最近邻是 many-to-one，可能把多个预测点吸到同一 GT 点；靠 Dice/CE 主项维持区域覆盖。
+
+### 5.2 Coherent Point Drift（CPD）
+
+把 GT 边界点看作以预测边界点为高斯中心的 GMM 采样，最小化负对数似然：
+
+```
+p(x_n) = (1-w)·Σ_m a_m N(x_n | p_m, σ²I) + w·U
+L_CPD  = −Σ_n b_n log p(x_n) / Σ_n b_n      # 双向各算一次取平均
+```
+
+- 文献：Myronenko & Song, *Point Set Registration: Coherent Point Drift*, TPAMI 2010。
+- 与 OT 的区别：后验责任是软最近邻，不做质量搬运/边缘约束；σ 起平滑作用。
+- 实现：`--loss cpd --cpd_w 0.2 --cpd_sigma 0.05 --cpd_outlier 0.1 --cpd_mode sym`；
+  损失减去完全重合时的参考密度，只在 0 附近起算（常数平移，不改梯度）。
+- 风险：σ 太小退化成硬最近邻，σ 太大对远点不敏感；0.05 归一化坐标约 13 像素。
+
+### 5.3 CPU 冒烟与权重标定
+
+`scripts/smoke_setset.py`（CPU，不占 GPU）结果：
+
+| 方法 | 位移 4px 损失 | 位移 20px 损失 | 梯度 | 空 GT | 10% 梯度份额建议权重 |
+| --- | --- | --- | --- | --- | --- |
+| Chamfer-sum | 0.0101 | 0.0567 | 有限非零 | 0 | 4.8 |
+| CPD-sym | 1.629 | 1.889 | 有限非零 | 0 | 0.22 |
+
+两条都满足：位移越大损失越大、梯度有限非零、空 GT 为 0。
+实际队列取 Chamfer w=3.0、CPD w=0.2（略保守，避免早期压坏 Dice）。
+
+### 5.4 队列
+
+先 1 epoch GPU 冒烟验证接线，再跑 100 epoch 全量；均叠在 FGR-Cross split、R50、SPARC、a0、seed 42：
+
+| 臂 | 配置 | 状态 |
+| --- | --- | --- |
+| CHAMFER-R50-SPARC | `--loss chamfer --chamfer_w 3.0 --chamfer_mode sum` | 冒烟后自动排队 |
+| CPD-R50-SPARC | `--loss cpd --cpd_w 0.2 --cpd_sigma 0.05 --cpd_outlier 0.1` | 冒烟后自动排队 |
+
+清单：[setset_nonot_20261204.csv](file:///E:/mkl/code/python_code/carotid-artery/scripts/manifests/setset_nonot_20261204.csv)。
+判定仍按同格 split：HD ≤ −0.1 且 Dice 不低于 −0.3 才算有效。
