@@ -579,7 +579,8 @@ class VisionTransformer(nn.Module):
                  brp=False, brp_levels="1,2", brp_gate=False, brp_control=False,
                  fd_mfea=False, fd_fgbr=False, cbam=0, head_hr=False,
                  sdf="none", sdf_tau=12.0, ds=False, abl=False,
-                 dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0, dec_wrmm_nolf=0):
+                 dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0, dec_wrmm_nolf=0,
+                 unc_gate=0, unc_gate_ew=0.5, unc_gate_mfloor=0.1):
         super(VisionTransformer, self).__init__()
         self.num_classes = num_classes
         self.zero_head = zero_head
@@ -774,6 +775,16 @@ class VisionTransformer(nn.Module):
             self.decoder.dec_wrmm_all = nn.ModuleList([
                 _blk(c) if i in levels else nn.Identity()
                 for i, c in enumerate(config['decoder_channels'])])
+        # 不确定性门控（2026-12-07，用户指派）：CCFR 的 UncertaintyGate 单变量移植，
+        # 挂在解码器末级特征、分割头之前。最后创建（RNG 对齐），残差零初始化恒等起步。
+        self.unc_gate = None
+        if unc_gate:
+            if not isinstance(self.decoder, DecoderCup):
+                raise ValueError('--unc_gate 只接标准 DecoderCup（--bdfr_v2 1 不支持）')
+            from .uncertainty import UncFeatureGate
+            self.unc_gate = UncFeatureGate(config['decoder_channels'][-1],
+                                           edge_w=float(unc_gate_ew),
+                                           m_floor=float(unc_gate_mfloor))
 
     def forward(self, x):
         x_in = x
@@ -786,6 +797,12 @@ class VisionTransformer(nn.Module):
             # FDS / 多尺度深监督：解码器额外返回辅助 logits 列表 [(logits, w), ...]
             x, ds_aux = x
         logits = self.segmentation_head(x)
+        if self.unc_gate is not None:
+            # 未训练时 res 全零 → x' ≡ x，logits 与不挂载逐位一致；
+            # prob 用 detach 的当前预测，只作门控掩码（不回传预测头）。
+            prob = torch.softmax(logits.detach(), dim=1)[:, 1:2]
+            x = self.unc_gate(x, prob, x_in)
+            logits = self.segmentation_head(x)
         if self.hr_head is not None:
             # 224² 级补原图全分辨率证据（I/5×5 均值/21×21 均值/9×9 局部标准差）
             logits = logits + self.hr_head(x, x_in[:, :1])

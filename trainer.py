@@ -714,12 +714,29 @@ def trainer_synapse(args, model, snapshot_path):
             'ema': float(getattr(args, 'tc_ema', 0.9)),
             'warmup': int(getattr(args, 'tc_warmup', 10)),
             'iters': int(getattr(args, 'tc_iters', 6)),
+            'profile': str(getattr(args, 'tc_profile', 'mean')),
+            'alpha': float(getattr(args, 'tc_alpha', 2.0)),
+            'topk': int(getattr(args, 'tc_topk', 64)),
         })
 
         def seg_loss(out, label):
             l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
-            per = regional_hd_loss(out, label, term='sym', iters=tc['iters'],
-                                   profile='mean', return_per=True)
+            if tc['profile'] == 'softmax':
+                # 逐病例软最大值：直接用 term='h' 的 alpha-LogSumExp，
+                # 除以 I 归一，使量级与 mean 剖面可比。
+                per = regional_hd_loss(out, label, term='h', iters=tc['iters'],
+                                       alpha=tc['alpha'], profile='mean',
+                                       return_per=True)
+            elif tc['profile'] == 'topk':
+                # 两侧各取最远 k 个像素，EDT 精确距离、不截断；k 固定，单点权重 1/k。
+                per = regional_hd_loss(out, label, term='sym', iters=tc['iters'],
+                                       profile='topk', topk=tc['topk'],
+                                       topk_tau=0.5, topk_scale=16.0,
+                                       topk_shape='linear', topk_cap=32.0,
+                                       spacing_yx=0.665, return_per=True)
+            else:
+                per = regional_hd_loss(out, label, term='sym', iters=tc['iters'],
+                                       profile='mean', return_per=True)
             b = per.shape[0]
             valid = (label.reshape(b, -1).sum(dim=1) > 0).float()
             cases = tc['cases']
@@ -1538,12 +1555,13 @@ def trainer_synapse(args, model, snapshot_path):
                 parts_str))
 
             if iter_num % 20 == 0:
-                image = image_batch[1, 0:1, :, :]
+                vis_idx = 1 if image_batch.shape[0] > 1 else 0
+                image = image_batch[vis_idx, 0:1, :, :]
                 image = (image - image.min()) / (image.max() - image.min())
                 writer.add_image('train/Image', image, iter_num)
                 outputs = torch.argmax(torch.softmax(_primary_out(outputs), dim=1), dim=1, keepdim=True)
-                writer.add_image('train/Prediction', outputs[1, ...] * 50, iter_num)
-                labs = label_batch[1, ...].unsqueeze(0) * 50
+                writer.add_image('train/Prediction', outputs[vis_idx, ...] * 50, iter_num)
+                labs = label_batch[vis_idx, ...].unsqueeze(0) * 50
                 writer.add_image('train/GroundTruth', labs, iter_num)
 
         # 每 epoch 记录所有融合门控 gamma 的绝对值最大值，用于判断门控是否已经在学
@@ -1731,4 +1749,14 @@ def eval_checkpoint_postproc(args, model):
         print('postproc %-12s dice=%.2f assd=%.4f hd=%.4f hd95=%.4f n=%d' % (
             m, s['dice']['mean'] * 100, s['assd']['mean'], s['hd']['mean'],
             s['hd95']['mean'], len(acc[m])))
+
+    # TAFT 难例选择：把 none 模式的逐病例指标落盘，供生成 hard/replay 列表
+    import csv as _csv
+    _out = os.path.join('logs', 'queue', 'taft_select_%s.csv' % args.subset)
+    with open(_out, 'w', newline='', encoding='utf-8') as _f:
+        _w = _csv.DictWriter(_f, fieldnames=['case', 'dice', 'assd', 'hd95', 'hd',
+                                             'delta_area', 'iou', 'recall', 'precision'])
+        _w.writeheader()
+        _w.writerows(acc['none'])
+    print('[taft_select] wrote %s n=%d' % (_out, len(acc['none'])))
 

@@ -285,6 +285,14 @@ parser.add_argument('--tc_warmup', type=int, default=10,
                     help='tailcvar 的尾部项预热 epoch 数（前 N 轮只开均值项，避免早期尾部噪声）')
 parser.add_argument('--tc_iters', type=int, default=6,
                     help='tailcvar 的 per-case RHD 距离剖面腐蚀步数 I（默认与 split+RHD 的 I6 对齐）')
+parser.add_argument('--tc_profile', type=str, default='mean', choices=['mean', 'softmax', 'topk'],
+                    help='tailcvar 的逐病例距离剖面：mean = RHD 均值；'
+                         'softmax = 逐病例软最大值（贴近 HD 的最远点）；'
+                         'topk = 两侧各取最远 k 个像素的均值')
+parser.add_argument('--tc_alpha', type=float, default=2.0,
+                    help='tailcvar softmax 剖面的温度 alpha（越小越接近 max，默认 2.0）')
+parser.add_argument('--tc_topk', type=int, default=64,
+                    help='tailcvar topk 剖面的 k（每侧最远 k 个像素）')
 parser.add_argument('--rhd_term', type=str, default='sym', choices=['sym', 'ah', 'h'],
                     help='rhd 的组合方式（对应 #82 官方 LAHsymLoss / LAHLoss / LHLoss）：'
                          'sym = 两侧归一化距离能量的均值（论文主用）；'
@@ -571,6 +579,16 @@ parser.add_argument('--fgr_ddbe_couple', type=int, default=0,
                          '（零参数接口，参数量与「编码器 FGR + 解码器 DDBE 各挂其位」'
                          '的组合臂逐位一致）。需要 --arch unet + --ddbe 4 + '
                          '--fgr 1 --fgr_pos enc 同时给')
+parser.add_argument('--unc_gate', type=int, default=0,
+                    help='1 = 不确定性门控特征细化（CCFR UncertaintyGate 单变量移植）：'
+                         '解码器末级特征按 g=clamp((1-ew)·4p(1-p)+ew·E, min) 混合'
+                         '局部/全局统计，残差零初始化恒等起步；只接 --arch baseline '
+                         '--vit_layers 0，与 sdf/ds/abl/hr_head/bdfr_v2 互斥')
+parser.add_argument('--unc_gate_ew', type=float, default=0.5,
+                    help='--unc_gate 1 时边缘强度 E 的权重（其余为预测不确定性 4p(1-p)；'
+                         '默认 0.5/0.5，同 CCFR Eq.5）')
+parser.add_argument('--unc_gate_mfloor', type=float, default=0.1,
+                    help='--unc_gate 1 时门下限（默认 0.1，同 CCFR）')
 parser.add_argument('--freeze', type=str, default='none',
                     choices=['none', 'fgr', 'fgr_head', 'fgr_dec', 'fgr_enc', 'dec'],
                     help='冻结档（2026-11-29，训练阶段协议）：决定哪些参数承担梯度。'
@@ -807,6 +825,24 @@ if args.fgr_ddbe_couple:
         parser.error('--fgr_ddbe_couple 需要 --fgr 1 --fgr_pos enc（门来自编码器 FGR）')
     if args.ddbe != 4:
         parser.error('--fgr_ddbe_couple 需要 --ddbe 4（解码器四级 DDBE 全挂）')
+if args.unc_gate:
+    # 门挂在宿主的「末级解码特征 → 分割头」之间：R50+DecoderCup 与标准 U-Net 两条路都接了；
+    # sdf/ds/abl/hr_head 都会改变「分割头 → 概率 → 门」的读数口径，单变量臂不予混挂。
+    if args.arch == 'baseline':
+        if args.vit_layers != 0:
+            parser.error('--unc_gate 在 baseline 上只接 --vit_layers 0（R50 + DecoderCup）')
+    elif args.arch == 'unet':
+        if args.unet_style != 'plain':
+            parser.error('--unc_gate 在 unet 上只接 --unet_style plain（标准 U-Net 宿主）')
+    else:
+        parser.error('--unc_gate 只接 --arch baseline --vit_layers 0 或 --arch unet --unet_style plain')
+    if args.sdf != 'none' or args.ds or args.abl or args.head_hr or args.bdfr_v2:
+        parser.error('--unc_gate 与 sdf/ds/abl/hr_head/bdfr_v2 互斥'
+                     '（门需要标准解码器末级 + 单一分割头，否则读数不可归因）')
+    if args.unc_gate_ew < 0 or args.unc_gate_ew > 1:
+        parser.error('--unc_gate_ew 取值 0~1')
+    if args.unc_gate_mfloor < 0 or args.unc_gate_mfloor > 1:
+        parser.error('--unc_gate_mfloor 取值 0~1')
 if args.freeze != 'none':
     # 冻结档只对「主链上的解码器改写」有定义：enc/skip 位置的改写没有独立的
     # 解码器分组，档位名会指错东西，直接拒绝
@@ -1035,8 +1071,13 @@ if args.loss == 'tailcvar':
         parser.error('--tc_warmup 不能为负')
     if args.tc_iters < 1:
         parser.error('--tc_iters 必须 >= 1')
+    if args.tc_profile == 'softmax' and args.tc_alpha <= 0:
+        parser.error('--tc_alpha 必须 > 0')
+    if args.tc_profile == 'topk' and args.tc_topk < 1:
+        parser.error('--tc_topk 必须 >= 1')
 elif (args.tc_w_mean != 0.5 or args.tc_w_tail != 1.0 or args.tc_q != 0.2
-      or args.tc_ema != 0.9 or args.tc_warmup != 10 or args.tc_iters != 6):
+      or args.tc_ema != 0.9 or args.tc_warmup != 10 or args.tc_iters != 6
+      or args.tc_profile != 'mean' or args.tc_alpha != 2.0 or args.tc_topk != 64):
     parser.error('--tc_* 只在 --loss tailcvar 下生效，请同时给 --loss tailcvar')
 if getattr(args, 'rhd_gate', 0):
     if args.loss != 'rhd':
@@ -1250,6 +1291,13 @@ if __name__ == "__main__":
                 snapshot_path += '_fgrs'
             else:
                 snapshot_path += '_fgr'
+        if args.unc_gate:
+            # 不确定性门与宿主分开目录；非默认 ew/floor 也要进后缀，避免不同档互相覆盖
+            snapshot_path += '_ug'
+            if abs(float(args.unc_gate_ew) - 0.5) > 1e-12:
+                snapshot_path += 'ew%g' % args.unc_gate_ew
+            if abs(float(args.unc_gate_mfloor) - 0.1) > 1e-12:
+                snapshot_path += 'mf%g' % args.unc_gate_mfloor
         if args.fgr_ddbe_couple:
             # 耦合臂与「各挂其位」组合臂参数量相同但接口不同，必须分目录
             snapshot_path += '_cpl'
@@ -1345,6 +1393,12 @@ if __name__ == "__main__":
                 snapshot_path += '_TCm%sWt%sQ%sE%sWU%dI%d' % (
                     args.tc_w_mean, args.tc_w_tail, args.tc_q,
                     args.tc_ema, args.tc_warmup, args.tc_iters)
+                if args.tc_profile != 'mean':
+                    snapshot_path += '_P%s' % args.tc_profile
+                    if args.tc_profile == 'softmax':
+                        snapshot_path += 'A%s' % str(args.tc_alpha).replace('.', 'p')
+                    elif args.tc_profile == 'topk':
+                        snapshot_path += 'K%d' % args.tc_topk
             if args.loss == 'boundary' and args.bl_w != 5.0:
                 snapshot_path += '_B%s' % args.bl_w
             if args.loss == 'boundary' and getattr(args, 'bl_base', 'ce_dice') != 'ce_dice':
@@ -1560,7 +1614,10 @@ if __name__ == "__main__":
         else:
             from networks.unet import UNet as _UNetCls
             _extra = {}
-        net = _UNetCls(in_channels=1, num_classes=args.num_classes, **_extra,
+        _unc = (dict(unc_gate=bool(args.unc_gate), unc_gate_ew=args.unc_gate_ew,
+                     unc_gate_mfloor=args.unc_gate_mfloor)
+                if args.unet_style == 'plain' else {})
+        net = _UNetCls(in_channels=1, num_classes=args.num_classes, **_extra, **_unc,
                    ddbe_level=args.ddbe,
                    asr=bool(args.asr), ddbe_hf_op=args.ddbe_hf_op,
                    ddbe_nolf=bool(args.ddbe_nolf),
@@ -1657,7 +1714,9 @@ if __name__ == "__main__":
                       sdf=args.sdf, sdf_tau=args.sdf_tau,
                       ds=bool(args.ds), abl=bool(args.abl),
                       dec_wrmm=args.dec_wrmm, dec_wrmm_op=args.dec_wrmm_op,
-                   dec_wrmm_mlkm=args.dec_wrmm_mlkm, dec_wrmm_nolf=args.dec_wrmm_nolf).cuda()
+                   dec_wrmm_mlkm=args.dec_wrmm_mlkm, dec_wrmm_nolf=args.dec_wrmm_nolf,
+                   unc_gate=bool(args.unc_gate), unc_gate_ew=args.unc_gate_ew,
+                   unc_gate_mfloor=args.unc_gate_mfloor).cuda()
     if args.arch != 'ccfr' and not args.no_pretrain:
         if args.arch == 'wmren' and args.wmren_enc in ('r50', 'r50deep', 'r50wrmm', 'r50seq'):
             # wmren 的 load_from 是空操作（WRMM 无可迁移形状）；R50 编码器臂单独吃 R50 那部分权重

@@ -536,6 +536,7 @@ class PlainUNet(nn.Module):
                  fgr_v3=False, fgr_ctx="single", fgr_gate_m=True, fgr_residual=False,
                  dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0, dec_wrmm_nolf=0,
                  asr=False, eff=False, sdf="none", ds=False,
+                 unc_gate=0, unc_gate_ew=0.5, unc_gate_mfloor=0.1,
                  **_ignored):
         super().__init__()
         unsupported = {"asr": asr, "eff": eff,
@@ -620,6 +621,13 @@ class PlainUNet(nn.Module):
 
             self.dec_wrmms = nn.ModuleList(
                 [_blk(c) if i in levels else nn.Identity() for i, c in enumerate(dec_chs)])
+        # 不确定性门控（2026-12-07）：与 R50 宿主同一条公式，挂在末级解码特征、
+        # 1×1 分割头之前；最后创建（RNG 对齐），残差零初始化恒等起步。
+        self.unc_gate = None
+        if unc_gate:
+            from networks.uncertainty import UncFeatureGate
+            self.unc_gate = UncFeatureGate(c0, edge_w=float(unc_gate_ew),
+                                           m_floor=float(unc_gate_mfloor))
 
     def _enc_fgr(self, idx, x):
         if self.fgr_modules is None or self.fgr_pos != "enc":
@@ -675,6 +683,12 @@ class PlainUNet(nn.Module):
         if self.dec_wrmms is not None:
             d1 = self.dec_wrmms[3](d1)
         out = self.d1_2(d1)
+        if self.unc_gate is not None:
+            # 未训练时 res 全零 → d1 不变，out 与不挂载逐位一致；
+            # prob 取 detach 的当前预测，只作门控掩码。
+            prob = torch.softmax(out.detach(), dim=1)[:, 1:2]
+            d1 = self.unc_gate(d1, prob, x)
+            out = self.d1_2(d1)
         return out
 
     def load_from(self, weights):
