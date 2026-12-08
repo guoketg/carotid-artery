@@ -37,13 +37,15 @@ parser.add_argument('--grad_accum', type=int, default=1,
 parser.add_argument('--fusion', type=str, default='none', choices=['none', 'se', 'cross'],
                     help='feature fusion between main and wavelet branch')
 parser.add_argument('--arch', type=str, default='baseline',
-                    choices=['baseline', 'dual', 'split', 'unet', 'wmren', 'ccfr',
-                             'fdfunet', 'weaveseg', 'unetpp', 'deeplabv3p'],
+                    choices=['baseline', 'dual', 'split', 'unet', 'xnet', 'gobletnet',
+                             'wmren', 'ccfr', 'fdfunet', 'weaveseg', 'unetpp', 'deeplabv3p'],
                     help='baseline = R50 + DecoderCup【默认 ResNet50 宿主，须显式写 --vit_layers 0】；'
                          '--vit_layers>=1 即完整 TransUNet【已封存，需 --allow_legacy_tu 1】/ '
                          'dual = 双骨干交错 + 四级双向融合 (D11) / '
                          'split = 局部(R50)与全局(ViT-B/16)彻底分离、14² 单点融合 / '
                          'unet = 纯卷积复现网络（独立训练，与 baseline 互不混用）/ '
+                         'xnet = XNet（ICCV 2023）小波低/高频双支复现 / '
+                         'gobletnet = GobletNet（TMI 2024）语义+HF 双编码器复现 / '
                          'ccfr = ESWA-D-25-34301 两阶段复现（EA-Net + rectified flow 精修）/ '
                          'fdfunet = Neural Networks 2024 多尺度频率滤波网络复现（UNet* + DRDAC + FEM）/ '
                          'unetpp = Zhou et al. 2018 UNet++ 嵌套密集跳连复现（不含深度监督）/ '
@@ -379,6 +381,8 @@ parser.add_argument('--unetpp_ds', type=int, default=0,
                     help='UNet++ 是否启用论文的深度监督（0/1）')
 parser.add_argument('--deeplab_os', type=int, default=16,
                     help='DeepLabv3+ 的 output stride（16 或 8）')
+parser.add_argument('--hf_lambda', type=float, default=0.3,
+                    help='GobletNet HF 图的低频回灌权重 λ（论文最优 0~0.3）')
 parser.add_argument('--biou_w', type=float, default=0.0,
                     help='Boundary IoU 损失的叠加权重（0 表示不用）')
 parser.add_argument('--biou_band', type=int, default=3,
@@ -1163,7 +1167,7 @@ if args.fdfunet_ablate and args.arch != 'fdfunet':
     parser.error('--fdfunet_ablate 只接了 --arch fdfunet')
 if args.fdfunet_ablate and args.fdfunet_variant != 'full':
     parser.error('--fdfunet_ablate 只能叠在完整版上（--fdfunet_variant full）')
-if args.arch in ('unet', 'wmren', 'fdfunet', 'unetpp', 'deeplabv3p'):
+if args.arch in ('unet', 'xnet', 'gobletnet', 'wmren', 'fdfunet', 'unetpp', 'deeplabv3p'):
     # 独立复现网络在 forward 内自算小波输入，数据集必须给 1 通道原图
     if args.fusion != 'none':
         parser.error('--fusion 只接了 baseline，unet/unetpp/deeplabv3p 是独立复现网络')
@@ -1420,7 +1424,7 @@ if __name__ == "__main__":
             if args.loss == 'cpd':
                 snapshot_path += '_S%sW%sO%s' % (
                     args.cpd_sigma, args.cpd_w, args.cpd_outlier)
-        if args.arch in ('unet', 'wmren', 'fdfunet', 'unetpp', 'deeplabv3p'):
+        if args.arch in ('unet', 'xnet', 'gobletnet', 'wmren', 'fdfunet', 'unetpp', 'deeplabv3p'):
             if args.arch == 'unet' and args.unet_style == 'plain':
                 # 标准 U-Net 宿主单独分目录（残差版快照一律归 _unet，不互相覆盖）
                 snapshot_path += '_punet'
@@ -1681,6 +1685,15 @@ if __name__ == "__main__":
         from networks.unetpp import UNetPP
         net = UNetPP(in_channels=1, num_classes=args.num_classes,
                      ds=bool(args.unetpp_ds)).cuda()
+    elif args.arch == 'xnet':
+        # XNet（ICCV 2023）：小波低/高频双支 + X 形融合，返回 (out_lf, out_hf)
+        from networks.xnet import XNet
+        net = XNet(in_channels=1, num_classes=args.num_classes).cuda()
+    elif args.arch == 'gobletnet':
+        # GobletNet（TMI 2024）：语义 + HF 双编码器，FAM 四级融合，单输出
+        from networks.gobletnet import GobletNet
+        net = GobletNet(in_channels=1, num_classes=args.num_classes,
+                        hf_lambda=args.hf_lambda).cuda()
     elif args.arch == 'deeplabv3p':
         # TorchVision DeepLabv3+（ResNet50 + ASPP，ImageNet 预训练主干）
         from networks.deeplabv3p import DeepLabV3Plus
@@ -1717,7 +1730,7 @@ if __name__ == "__main__":
                    dec_wrmm_mlkm=args.dec_wrmm_mlkm, dec_wrmm_nolf=args.dec_wrmm_nolf,
                    unc_gate=bool(args.unc_gate), unc_gate_ew=args.unc_gate_ew,
                    unc_gate_mfloor=args.unc_gate_mfloor).cuda()
-    if args.arch != 'ccfr' and not args.no_pretrain:
+    if args.arch not in ('ccfr', 'xnet', 'gobletnet') and not args.no_pretrain:
         if args.arch == 'wmren' and args.wmren_enc in ('r50', 'r50deep', 'r50wrmm', 'r50seq'):
             # wmren 的 load_from 是空操作（WRMM 无可迁移形状）；R50 编码器臂单独吃 R50 那部分权重
             net.load_r50(weights=np.load(config_vit.pretrained_path))

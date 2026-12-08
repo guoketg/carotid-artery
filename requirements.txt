@@ -14,6 +14,9 @@ h5py==3.16.0
 nibabel==5.4.2
 SimpleITK==2.5.6
 
+# 小波预处理（XNet / GobletNet 的 db2 输入）
+PyWavelets==1.9.0
+
 # 网络配置与评估
 ml-collections==1.1.0
 MedPy==0.5.2

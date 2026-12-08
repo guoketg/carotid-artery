@@ -22,7 +22,7 @@ from scipy import ndimage
 from . import vit_seg_configs as configs
 from .vit_seg_modeling_resnet_skip import ResNetV2
 from .ddbe import DDBE, CBAMResidual
-from .bdfr_v2 import DDBEv2
+from .bdfr_v2 import DDBEv2, ACAMv2
 from .sdf import SDFHead
 from .abl import ABLHead
 
@@ -497,19 +497,20 @@ class DecoderCup(nn.Module):
 
 
 class DecoderCupBDFR(nn.Module):
-    """BDFR-Net 忠实版解码器（Eq.1–6）。
+    """BDFR-Net 忠实版解码器（Eq.1–10）。
 
-    每级：DDBE(解码特征) → 上采样 → concat(编码 skip) → conv 细化。
-    ACAM（论文 Eq.7–10）已于 2026-11-20 整体移除，skip 融合固定为 concat。
-    TransUNet 的 skip 在 28/56/112（比解码特征 14/28/56 浅一个八度），
-    融合只能落在上采样之后，这是骨干决定的相位差。
+    每级：DDBE(解码特征) → 上采样 → ACAM(编码 skip, 解码特征) 加性融合 → conv 细化。
+    ACAM 缺失时回退 concat。TransUNet 的 skip 在 28/56/112（比解码特征
+    14/28/56 浅一个八度），因此 ACAM 只能落在上采样之后的融合点，这是骨干
+    决定的唯一相位差。
     """
 
-    def __init__(self, config, use_ddbe=True, wave_op='haar', nolf=False):
+    def __init__(self, config, use_ddbe=True, use_acam=True, wave_op='haar', nolf=False):
         super(DecoderCupBDFR, self).__init__()
         self.config = config
         self.n_skip = config.n_skip
         self.use_ddbe = use_ddbe
+        self.use_acam = use_acam
         self.wave_op = wave_op
         self.nolf = bool(nolf)
         head_channels = 512
@@ -519,16 +520,20 @@ class DecoderCupBDFR(nn.Module):
         skip_channels = list(config.skip_channels)  # 拷贝，避免原地改 config
         for i in range(4 - self.n_skip):
             skip_channels[3 - i] = 0
+        self.fused = [use_acam and sk > 0 for sk in skip_channels]
         self._in_channels = list(in_channels)
         self.ups = nn.ModuleList([nn.UpsamplingBilinear2d(scale_factor=2) for _ in in_channels])
         self.conv1 = nn.ModuleList([
-            Conv2dReLU(ic + sk, oc, 3, padding=1, use_batchnorm=True)
-            for ic, oc, sk in zip(in_channels, decoder_channels, skip_channels)])
+            Conv2dReLU(ic if fz else ic + sk, oc, 3, padding=1, use_batchnorm=True)
+            for ic, oc, sk, fz in zip(in_channels, decoder_channels, skip_channels, self.fused)])
         self.conv2 = nn.ModuleList([
             Conv2dReLU(oc, oc, 3, padding=1, use_batchnorm=True) for oc in decoder_channels])
         if use_ddbe:
             self.ddbe = nn.ModuleList(
                 [DDBEv2(c, wave_op=wave_op, nolf=nolf) for c in in_channels])
+        if use_acam:
+            self.acam = nn.ModuleList([
+                ACAMv2(sk, ic) for sk, ic in zip(skip_channels[:self.n_skip], in_channels[:self.n_skip])])
         # CBAM 归因对照由 VisionTransformer 在全部基础权重之后挂（RNG 对齐）
         self.cbam = None
         self.fds = None  # BDFR 版不接 FDS
@@ -545,7 +550,9 @@ class DecoderCupBDFR(nn.Module):
                 x = self.cbam[i](x)
             x = up(x)
             skip = features[i] if (features is not None and i < self.n_skip) else None
-            if skip is not None:
+            if self.fused[i]:
+                x = self.acam[i](skip, x)
+            elif skip is not None:
                 x = torch.cat([x, skip], dim=1)
             x = c2(c1(x))
         return x
@@ -572,7 +579,7 @@ class VisionTransformer(nn.Module):
     def __init__(self, config, img_size=224, num_classes=21843, zero_head=False, vis=False,
                  ddbe_level=0,
                  ddbe_hf_op="haar", ddbe_nolf=0,
-                 bdfr_v2=False, bdfr_ddbe=True, bdfr_wave_op="haar", bdfr_nolf=0,
+                 bdfr_v2=False, bdfr_ddbe=True, bdfr_acam=True, bdfr_wave_op="haar", bdfr_nolf=0,
                  ffusion=False, r50_fdf="none", fgr=False, fgr_mode="whole",
                  fgr_pos="dec", fgr_cross=False, fgr_cross_diff=False, fgr_band="lapf",
                  fgr_v3=False, fgr_ctx="single", fgr_gate_m=True, fgr_residual=False,
@@ -586,11 +593,11 @@ class VisionTransformer(nn.Module):
         self.zero_head = zero_head
         self.classifier = config.classifier
         self.transformer = Transformer(config, img_size, vis, in_channels=3)
-        # bdfr_v2：BDFR-Net 忠实解码器（DDBE×4，skip 融合固定 concat）
+        # bdfr_v2：BDFR-Net 忠实解码器（DDBE×4 + ACAM skip 加性融合）
         self.bdfr_v2 = bdfr_v2
         if bdfr_v2:
-            self.decoder = DecoderCupBDFR(config, use_ddbe=bdfr_ddbe, wave_op=bdfr_wave_op,
-                                          nolf=bool(bdfr_nolf))
+            self.decoder = DecoderCupBDFR(config, use_ddbe=bdfr_ddbe, use_acam=bdfr_acam,
+                                          wave_op=bdfr_wave_op, nolf=bool(bdfr_nolf))
         else:
             self.decoder = DecoderCup(config, ffusion=ffusion)
         self.segmentation_head = SegmentationHead(

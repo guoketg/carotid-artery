@@ -53,6 +53,31 @@ def _standardize(x, eps=1e-6):
     return (x - mean) / std
 
 
+def db2_lf_hf(x, lf_weight=0.0):
+    """图像域 1 级 db2 DWT/IDWT，返回 (LF, HF)，与 XNet/GobletNet 官方预处理一致。
+
+    官方仓库用 pywt.dwt2/idwt2(db2, mode='symmetric') 离线生成两张图；
+    这里在 forward 内现算，训练/测试同口径。重建后逐样本 z-score。
+    """
+    import numpy as np
+    import pywt
+
+    arr = x.detach().cpu().numpy()
+    if arr.ndim == 4:
+        arr = arr[:, 0]
+    lfs, hfs = [], []
+    for img in arr:
+        ll, (lh, hl, hh) = pywt.dwt2(img, 'db2', mode='symmetric')
+        zero = np.zeros_like(lh)
+        lf = pywt.idwt2((ll, (zero, zero, zero)), 'db2', mode='symmetric')
+        hf = pywt.idwt2((lf_weight * ll, (lh, hl, hh)), 'db2', mode='symmetric')
+        lfs.append(lf)
+        hfs.append(hf)
+    lf = torch.from_numpy(np.stack(lfs)[:, None]).to(device=x.device, dtype=x.dtype)
+    hf = torch.from_numpy(np.stack(hfs)[:, None]).to(device=x.device, dtype=x.dtype)
+    return _standardize(lf), _standardize(hf)
+
+
 def laplacian_split_channels(x):
     """模块内可替换 Haar 的拉普拉斯分解：(B,C,H,W) -> (LL, [D,D,D])。
 
