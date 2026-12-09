@@ -387,6 +387,16 @@ parser.add_argument('--deeplab_os', type=int, default=16,
                     help='DeepLabv3+ 的 output stride（16 或 8）')
 parser.add_argument('--hf_lambda', type=float, default=0.3,
                     help='GobletNet HF 图的低频回灌权重 λ（论文最优 0~0.3）')
+parser.add_argument('--freqmix', type=int, default=0,
+                    help='1 = 训练期批内频域幅度混合（跨中心域泛化，单源不混数据）')
+parser.add_argument('--freqmix_ratio', type=float, default=0.1,
+                    help='频域混合的低频块边长占比（默认 0.1）')
+parser.add_argument('--freqmix_lam', type=float, default=0.5,
+                    help='频域幅度混合强度 λ（默认 0.5）')
+parser.add_argument('--freqmix_mode', type=str, default='cons', choices=['aug', 'cons', 'both'],
+                    help='aug=只用混合图训练；cons=原图监督+混合视角一致性；both=两者都做')
+parser.add_argument('--freqmix_cons_w', type=float, default=0.2,
+                    help='频域混合一致性项权重（默认 0.2）')
 parser.add_argument('--biou_w', type=float, default=0.0,
                     help='Boundary IoU 损失的叠加权重（0 表示不用）')
 parser.add_argument('--biou_band', type=int, default=3,

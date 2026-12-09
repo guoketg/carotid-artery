@@ -45,6 +45,8 @@
 
 $script:QueuePriorityTable = @(
     @{ pat = "queue_four_freq_a0_3seed.ps1";     p = 9 },   # 频域四方法 3-seed 补齐（BDFR/FDFUNet/XNet/Goblet × SPARC/ZN × 42/317/1029）；2026-12-08 登记：此前与 add3seed 都未登记，同为 Unknown=1 靠 PID 分先后 → 互锁空转 3.3 h
+    @{ pat = "queue_fill3seed.ps1";              p = 5 },   # fill missing seeds: UNet++(317/1029) + R50-FCCF(42)
+    @{ pat = "queue_fill3seed_extra.ps1";        p = 4 },   # extra: U-Net-FCCF(split) seed 42 x SPARC/ZN
     @{ pat = "queue_add3seed.ps1";               p = 8 },   # ResNet-50 / DeepLabv3+ 的 seed 317/1029 补齐；必须低于四方法队列（它自己已显式等待四方法收口）
     @{ pat = "queue_attr_a0_3sw.ps1";            p = 7 },   # 单一归因臂：标准 U-Net + a0 配方 + 三个旧开关叠加（0.5CE+0.5Dice / bs4+ga2 / 末轮）；低于 add3seed（2026-12-09 用户指派）
     @{ pat = "queue_bdou.ps1";                   p = 6 },   # B-DoU 损失（Sun et al., MICCAI 2023）单 seed 快速筛选：R50 FGR-Cross split × SPARC × seed42；低于用户已登记队列（2026-12-09 用户指派「先做单 seed 快速验证」）
@@ -63,6 +65,7 @@ $script:QueuePriorityTable = @(
     @{ pat = "queue_rhd_v3.ps1";                 p = 52 },  # RHD 第三代剖面六臂（窗口 16 / 误差区均值 / 温和尾部；导师要求「ResNet 上找稳定增益」，2026-11-28 指派；卡空即跑）
     @{ pat = "queue_a0_boundary_matrix.ps1";     p = 50 },  # Boundary Loss 三臂 × 四格 12 run（用户 2026-11-27 指派，A0 口径；卡空即跑）
     @{ pat = "queue_a0_boundary_sched.ps1";      p = 45 },  # Boundary 动态权重四臂（导师要求「起始小、末段大」，排在固定权重矩阵之后）
+    @{ pat = "queue_unet32_ours.ps1";           p = 65 },  # U-Net 严格按研究生配置(base32/bs16)的 Ours(FCCF+SFT) 3seed×2（2026-12-09 用户指派，最高）
     @{ pat = "queue_a0_base_3seed.ps1";          p = 60 },  # 基线（U-Net/R50）3-seed 补齐八臂（2026-11-26 用户指派："基线的3seed都要补上"；主表配对检验要用，最高）
     @{ pat = "queue_a0_fgr_3seed.ps1";           p = 33 },  # FGR 跨中心主线的 3-seed（U-Net×SPARC/ZN，seed 317/1029）+ DDBE(lapf)+FGR 叠加两臂（2026-11-25 用户指派，最高）
     @{ pat = "queue_a0_fgr_rhd_gate.ps1";        p = 3 },   # 门控加权区域 HD 损失两臂（FGR 门控高频图作掩码；用户 2026-11-25 指派，明确"排在队尾"，单进程独占）

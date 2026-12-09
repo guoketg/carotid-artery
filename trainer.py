@@ -1303,6 +1303,13 @@ def trainer_synapse(args, model, snapshot_path):
         for i_batch, sampled_batch in enumerate(trainloader):
             image_batch, label_batch = sampled_batch['image'], sampled_batch['label']
             image_batch, label_batch = image_batch.cuda(), label_batch.cuda()
+            if int(getattr(args, 'freqmix', 0)) > 0 and str(getattr(args, 'freqmix_mode', 'cons')) == 'aug':
+                from utils_freqmix import freq_mix_batch
+                image_batch = freq_mix_batch(
+                    image_batch,
+                    float(getattr(args, 'freqmix_ratio', 0.1)),
+                    float(getattr(args, 'freqmix_lam', 0.5)),
+                )
             if loss_name == 'sw':
                 sw_state['w'] = sampled_batch['weight'].cuda()
             if loss_name == 'singr':
@@ -1471,6 +1478,23 @@ def trainer_synapse(args, model, snapshot_path):
                     cons_state['l_cons'] = l_cons.detach()
                 else:
                     cons_state['l_cons'] = None
+            if int(getattr(args, 'freqmix', 0)) > 0 \
+                    and str(getattr(args, 'freqmix_mode', 'cons')) in ('cons', 'both') \
+                    and float(getattr(args, 'freqmix_cons_w', 0.2)) > 0 \
+                    and logits_main is not None:
+                from utils_freqmix import freq_mix_batch
+                img_alt = freq_mix_batch(
+                    image_batch,
+                    float(getattr(args, 'freqmix_ratio', 0.1)),
+                    float(getattr(args, 'freqmix_lam', 0.5)),
+                )
+                logits_alt = _primary_out(model(img_alt))
+                if isinstance(logits_alt, (tuple, list)):
+                    logits_alt = logits_alt[0]
+                p1 = torch.softmax(logits_main, dim=1)[:, 1:2]
+                p2 = torch.softmax(logits_alt, dim=1)[:, 1:2]
+                l_cons_fm = 1.0 - (2.0 * (p1 * p2).sum() + 1.0) / (p1.sum() + p2.sum() + 1.0)
+                loss = loss + float(getattr(args, 'freqmix_cons_w', 0.2)) * l_cons_fm
             skip_step, nan_streak = _check_finite_or_skip(
                 loss, nan_streak, nan_patience, iter_num + 1)
             if skip_step:
