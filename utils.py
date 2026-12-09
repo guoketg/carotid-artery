@@ -1610,6 +1610,87 @@ def band_dice_loss(logits, label, tau=2, eps=1e-6):
     return (per * valid).sum() / valid.sum().clamp(min=1.0)
 
 
+def boundary_dou_loss(logits, label, alpha_floor=0.0, alpha_max=0.8, eps=1e-6):
+    """Boundary Difference over Union 损失（Sun/Luo/Li, MICCAI 2023）。
+
+    原文 Eq.(2):  L = (G∪P − G∩P) / (G∪P − α·G∩P)
+    在 sigmoid 软概率上逐样本算：
+        G∪P   = Σ(p + g − p·g)
+        G∩P   = Σ(p·g)
+        G∪P−G∩P = Σ(p + g − 2·p·g)        （软对称差 = 误配边界区）
+    自适应 α（原文 Eq.(3)，并取官方实现的上截断 0.8）:
+        α_raw = 1 − 2·C/S,  α = min(α_raw, alpha_max)，α_max 默认 0.8
+        C = 内边界像素数：GT 前景里"十字 4 邻域中至少一个背景"的像素数
+        （官方 _adaptive_size：十字核 [[0,1,0],[1,1,1],[0,1,0]] 卷积后乘 GT、
+          去掉值==5 的全内部像素，再计数；S = GT 前景像素数）。
+    α 只由常量 GT 决定、不参与梯度。官方按整卷聚合 C/S；本项目是 2D 逐切片，
+    故逐样本算（每个 batch 元素对应一张切片，是 3D 整卷口径的 2D 自然对应）。
+    与 Dice 的关系（原文 §2.3）: 令 α'=1−α，
+        L = 1 − α'·S_I/(S_D + α'·S_I)，α'→1 退化为 Dice，α<1 时更盯 S_D/边界。
+    """
+    prob = torch.softmax(logits, dim=1)[:, 1]
+    gt = (label > 0).float()
+    if gt.dim() == 4:
+        gt = gt[:, 0]
+    if gt.shape[-2:] != prob.shape[-2:]:
+        gt = F.interpolate(gt.unsqueeze(1), size=prob.shape[-2:], mode='nearest').squeeze(1)
+    dims = (1, 2)
+    inter = (prob * gt).sum(dim=dims)
+    diff = (prob + gt - 2.0 * prob * gt).sum(dim=dims)   # G∪P − G∩P
+    union = (prob + gt - prob * gt).sum(dim=dims)        # G∪P
+    size = gt.sum(dim=dims)                              # S
+    # C：官方口径的内边界像素数（十字核卷积，仅 GT 前景计数，去掉全内部==5）
+    k = torch.tensor([[0.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 0.0]],
+                     device=gt.device, dtype=gt.dtype).view(1, 1, 3, 3)
+    Y = F.conv2d(gt.unsqueeze(1), k, padding=1).squeeze(1) * gt
+    C = ((Y > 0) & (Y < 5)).sum(dim=dims).to(gt.dtype)     # 内边界像素数
+    alpha = torch.minimum(1.0 - 2.0 * C / (size + eps),
+                          torch.full_like(size, float(alpha_max)))
+    alpha = alpha.clamp(min=float(alpha_floor))
+    per = diff / (union - alpha * inter + eps)
+    valid = (size > 0.5).float()
+    return (per * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def soft_skeleton_recall_loss(logits, label, tube_radius=2, eps=1e-6):
+    """Skeleton Recall Loss（Kirchhoff et al., ECCV 2024）。
+
+    原文 Eq.(1):  L_SkelRecall = -(1/|C|) Σ_c [ Σ_i Y_skel,i,c·Ŷ_i,c / Σ_i Y_skel,i,c ]
+    Y_skel 是 GT 的"管道骨架"（Algorithm 1）：
+        Ybin = GT>0 → skeletonize(Ybin) → dilate(菱形核 r=2) → ×GT（多类再按类归属）
+    Ŷ 为预测软概率。即：强制预测尽量覆盖 GT 骨架 ⇒ 保连通性。
+    骨架由常量 GT 决定、不参与梯度；本项目 2D 逐切片，用 skimage 在 CPU 上逐样本算
+    （224² 每张约 1–2 ms），按官方口径 radius=2。
+    返回负的 soft recall（值域约 [-1,0]，越小=骨架覆盖越全）。
+    """
+    from skimage.morphology import skeletonize, dilation
+    prob = torch.softmax(logits, dim=1)[:, 1]
+    gt = (label > 0).detach().cpu().numpy()
+    if gt.ndim == 4:
+        gt = gt[:, 0]
+    r = int(tube_radius)
+    if r > 0:
+        yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+        fp = (np.abs(yy) + np.abs(xx)) <= r          # 菱形（L1 球）核，与官方一致
+    else:
+        fp = None
+    skels = np.zeros_like(gt, dtype=bool)
+    for i in range(gt.shape[0]):
+        g = gt[i] > 0
+        if not g.any():
+            continue
+        s = skeletonize(g)
+        if fp is not None:
+            s = dilation(s, footprint=fp)
+        skels[i] = s & g                              # 骨架×GT（多类去混类的 2D 版）
+    skel_t = torch.from_numpy(skels.astype(np.float32)).to(prob.device)
+    num = (prob * skel_t).sum(dim=(1, 2))
+    den = skel_t.sum(dim=(1, 2))
+    rec = (num + eps) / (den + eps)
+    valid = (den > 0.5).float()
+    return -((rec * valid).sum() / valid.sum().clamp(min=1.0))
+
+
 # ============================================================================
 # 2026-11-28 新增：三项「文献族」附加损失（R50 上找稳定增益的第三轮）
 #   ① Poly-1（Leng et al., ICLR 2022）           ε·(1 − p_t)

@@ -1,8 +1,8 @@
 # 颈动脉斑块分割的分阶段微调
 
-## 2 方法
+## 1 方法
 
-### 2.1 问题定义与记号
+### 1.1 问题定义与记号
 
 设颈动脉超声数据集为 $\mathcal{D}=\{(x_i,y_i)\}_{i=1}^{N}$，其中 $x_i$ 为第 $i$ 幅图像，$y_i\in\{0,1\}^{H\times W}$ 为对应的斑块标注。分割网络 $f_\theta$ 将图像映射为两通道 logits，经 softmax 得到前景概率图 $p_i$。网络首先采用逐像素目标训练：
 
@@ -11,13 +11,13 @@ $$
 \tag{1}
 $$
 
-其中 $\mathcal{L}_{\text{BCE}}$ 与 $\mathcal{L}_{\text{Dice}}$ 分别为二元交叉熵与 Dice 损失。评价指标为 Dice 相似系数（DSC，%）、平均对称表面距离（ASSD，mm）和 Hausdorff 距离（HD，mm）。HD 是病例级统计量，因此测试集平均 HD 主要由少数边界误差较大的病例决定，而不是由平均像素误差决定。
+其中 $\mathcal{L}_{\text{BCE}}$ 与 $\mathcal{L}_{\text{Dice}}$ 分别为二元交叉熵与 Dice 损失。
 
-### 2.2 FGR-Cross Split 宿主结构
+### 1.2 FCCF 宿主结构
 
-本文的分阶段微调叠加在 FGR-Cross split 分割网络上。该网络是本文的第一项贡献，本节仅说明其作为宿主的接线方式。网络以 ResNet-50（ImageNet-21k 预训练）为编码器、DecoderCup 为解码器，输入为 $224\times224$ 的颈动脉超声图像。
+本文的分阶段微调叠加在 FCCF（Frequency-Complementary Cross Fusion，频带互补交叉融合）分割网络上。本节说明其作为分阶段微调的宿主结构。网络以 ResNet-50（ImageNet-21k 预训练）[2,3] 为编码器、DecoderCup [1] 为解码器，输入为 $224\times224$ 的颈动脉超声图像。
 
-在解码器每一级输出之后接入一个 FGR-Cross split 频率融合模块（图 1）。设该级的解码特征为 $x\in\mathbb{R}^{C\times H\times W}$，编码器 skip 特征为 $s\in\mathbb{R}^{C_s\times H\times W}$；若 $C_s\neq C$，先用 $1\times1$ 卷积把 $s$ 投影到 $C$ 通道。该级没有 skip 时（如最深层），高频支退回取 $x$。
+在解码器每一级输出之后接入一个 FCCF 频率融合模块（图 1）。设该级的解码特征为 $x\in\mathbb{R}^{C\times H\times W}$，编码器 skip 特征为 $s\in\mathbb{R}^{C_s\times H\times W}$；若 $C_s\neq C$，先用 $1\times1$ 卷积把 $s$ 投影到 $C$ 通道。该级没有 skip 时（如最深层），高频支退回取 $x$。
 
 高频支从 $s$ 提取。逐通道计算 4 邻域 Laplacian 并取绝对值：
 
@@ -46,7 +46,7 @@ $$
 \tag{4}
 $$
 
-split 档只保留低频近似 $\mathrm{LL}\in\mathbb{R}^{C\times H/2\times W/2}$，其余三个子带不使用；随后把 $\mathrm{LL}$ 双线性插值回 $H\times W$，记为 $f_l$。
+本文只保留低频近似 $\mathrm{LL}\in\mathbb{R}^{C\times H/2\times W/2}$，其余三个子带不使用；随后把 $\mathrm{LL}$ 双线性插值回 $H\times W$，记为 $f_l$。
 
 两支对齐后拼接为 $[f_h,f_l]\in\mathbb{R}^{2C\times H\times W}$。门控支把 $[x,f_h,f_l]\in\mathbb{R}^{3C\times H\times W}$ 用 16 个固定的多谱 DCT 基逐通道内积，压成 $z\in\mathbb{R}^{3C}$，再经 $\mathrm{Linear}(3C\to2C)$ 与 sigmoid 得到逐通道门 $w\in\mathbb{R}^{2C}$。融合结果为
 
@@ -55,13 +55,13 @@ y=x+\mathrm{Conv}_{1\times1}\big(w\odot[f_h,f_l]\big).
 \tag{5}
 $$
 
-其中门只调制频带支，主干 $x$ 以残差方式原样通过。fuse 的权重与偏置零初始化，因此训练第 0 步 $y=x$；gate 偏置取 2.0，初始门约为 0.88，接近全开。模块接在解码块与 DDBE 之后、下一级上采样之前，输入输出同形；R50 解码器四级共约 $+0.69$ M 参数。该模块在本文所有实验中固定不变，其自身的消融与跨库验证属于第一项贡献，不在本节重复。
+其中门只调制频带支，主干 $x$ 以残差方式原样通过。融合卷积的权重与偏置零初始化，因此初始时 $y=x$；门控偏置初始化为 2.0，初始门约为 0.88。模块接在解码块之后、下一级上采样之前，输入输出同形；ResNet-50 解码器四级共约 $+0.86$ M 参数。
 
-![图 1 FGR-Cross split 模块的结构](figs/fgr_split.png)
+![图 1 FCCF 模块的结构](figs/fgr_split.png)
 
-### 2.3 分阶段微调
+### 1.3 分阶段微调
 
-本文把优化过程划分为两个阶段。第一阶段从随机初始化开始训练 $E_1=100$ 个 epoch，学习率按余弦退火：
+本文把优化过程划分为两个阶段。第一阶段从随机初始化开始训练 $E_1=100$ 个 epoch，学习率按余弦退火 [4]：
 
 $$
 \theta^{(1)}=\arg\min_{\theta}\ \frac{1}{N}\sum_{i=1}^{N}\mathcal{L}_{\text{seg}}(\theta;\ x_i,y_i),
@@ -88,72 +88,150 @@ $$
 \tag{8}
 $$
 
-### 2.4 学习率再退火
+### 1.4 学习率再退火
 
-第一阶段的余弦调度衰减到 $1\times10^{-6}$ 后，模型会稳定在损失曲面的一个局部区域。以初始学习率的十分之一（$1\times10^{-5}$）重新启动，既足以离开该区域，又能保持与 $\theta^{(1)}$ 足够接近，从而保留已经学到的表示；随后的余弦衰减使模型收敛到第二个更低的损失盆地。
+第一阶段的余弦调度衰减到 $1\times10^{-6}$ 后，模型会稳定在损失曲面的一个局部区域。以初始学习率的十分之一（$1\times10^{-5}$）重新启动，既足以离开该区域，又能保持与 $\theta^{(1)}$ 足够接近，从而保留已经学到的表示；随后的余弦衰减使模型收敛到更低的损失区域。
 
-为分离“额外优化步数”和“学习率重启”两种效应，本文设置一个对照实验：同样继续训练 15 个 epoch，但学习率固定为 $1\times10^{-6}$。该对照表明，额外训练只能解释部分 HD 下降，剩余增益来自学习率再退火。
-
-### 2.5 模型选择与训练目标
+### 1.5 模型选择与训练目标
 
 两个阶段均使用式（1）的分割目标，并按验证集 Dice 选择模型。第二阶段不引入辅助损失、难例采样或测试后处理，因此不改变网络结构，也不增加推理开销；测试时的网络与第一阶段完全一致。
 
-### 2.6 与现有训练策略的关系
+### 1.6 与现有训练策略的关系
 
-带重启的余弦退火（SGDR）在单次训练内部周期性地抬高学习率；两阶段或级联式流程通常在阶段之间改变网络、输入分辨率或感兴趣区域。本文方法与二者的区别在于：网络、数据、分辨率和目标函数均保持不变，只在一个已经收敛的调度之后重新退火学习率。因此它属于训练调度层面的干预，而不是新的网络结构或多模型级联。
+带重启的余弦退火（SGDR）[4] 在单次训练内部周期性地抬高学习率；两阶段或级联式流程通常在阶段之间改变网络、输入分辨率或感兴趣区域。本文方法与二者的区别在于：网络、数据、分辨率和目标函数均保持不变，只在一个已经收敛的调度之后重新退火学习率。因此它属于训练调度层面的干预，而不是新的网络结构或多模型级联。
 
-### 2.7 复杂度与实现
+### 1.7 复杂度与实现
 
-第二阶段增加 15 个 epoch，相当于第一阶段预算的 15%，并复用第一阶段的 checkpoint；显存占用与推理图均不变。实现中第二阶段使用 AdamW，权重衰减 0.01，梯度裁剪 1.0，batch size 4 并累积两步梯度（等效 batch size 8），按验证集 Dice 保存最优模型。
+整个网络在 ResNet-50 上约 21.08 M 参数（不含频域融合模块时为 20.22 M）。第二阶段增加 15 个 epoch，相当于第一阶段预算的 15%，并复用第一阶段的权重；参数、显存占用与推理图均不变。实现中第二阶段使用 AdamW [5]，权重衰减 0.01，梯度裁剪 1.0，batch size 4 并累积两步梯度（等效 batch size 8），按验证集 Dice 保存最优模型。
 
-## 3 结果与讨论
+### 1.8 评价指标
 
-### 3.1 数据采集与预处理
+设 $A$ 与 $M$ 分别为算法在 0.5 阈值下得到的二值分割结果与人工标注，$\partial A$ 与 $\partial M$ 为对应的边界点集。Dice 相似系数定义为
 
-实验使用两个颈动脉超声数据集。SPARC 为内部单中心数据，训练集、验证集、测试集分别为 280、70、160 幅；Zhongnan 为外部跨中心数据，对应 357、88、191 幅。两个数据集均为 100% 阳性斑块切片，不含阴性或空白切片；图像宽高比为 $3{:}2$，对应物理视野约 $8\times12$ mm。SPARC 平均每名患者 3.5 幅切片（最多 10 幅），而 Zhongnan 有 75.3% 的患者只贡献 1 幅切片，跨库比较时需要考虑这一患者采样差异。所有图像缩放至 $224\times224$，并采用 1%~99% 分位 min–max 归一化。
+$$
+\mathrm{DSC}(A,M)=\frac{2|A\cap M|}{|A|+|M|}\times 100\%,
+\tag{9}
+$$
 
-### 3.2 实验设置
+Hausdorff 距离与平均对称表面距离分别为
 
-分割网络为 ResNet-50（ImageNet-21k 预训练）加 DecoderCup，并在解码器每一级输出之后接入 FGR-Cross split 模块（2.2 节）。第一阶段采用 A0 协议：AdamW，学习率 $1\times10^{-4}$，权重衰减 0.01，余弦退火至 $1\times10^{-6}$，梯度裁剪 1.0，BCE 与 Dice 等权，训练 100 个 epoch，batch size 8，按验证集选择模型。第二阶段仅改变学习率（$1\times10^{-5}$）、训练轮数（15）和 batch 设置（batch size 4、累积两步），其余与第一阶段一致。主结果取 3 个随机种子（42、317、1029）的均值。Dice 与 HD 以测试病例的均值 $\pm$ 标准差报告；HD 不做 HD95 截断。
+$$
+\mathrm{HD}(A,M)=\max\left(\max_{p\in\partial A} d(p,\partial M),\ \max_{p\in\partial M} d(p,\partial A)\right),
+\tag{10}
+$$
 
-### 3.3 主结果
+$$
+\mathrm{ASSD}(A,M)=\frac{1}{2}\left(\frac{1}{|\partial A|}\sum_{p\in\partial A} d(p,\partial M)+\frac{1}{|\partial M|}\sum_{p\in\partial M} d(p,\partial A)\right),
+\tag{11}
+$$
 
-表 1 给出第一阶段模型、恒定学习率对照和分阶段微调的结果。分阶段微调在两个数据集上均提高 Dice，并在全部 6 组配对种子中降低 HD。SPARC 上 HD 平均下降 0.026 mm（$-3.8\%$），Zhongnan 上下降 0.020 mm（$-3.8\%$）；Dice 分别提高 0.19 和 0.16 个百分点。
+其中 $d(p,\partial M)$ 与 $d(p,\partial A)$ 分别为点 $p$ 到对应边界点集的最短欧氏距离；HD 取完整 Hausdorff 距离，不做 HD95 截断。设 $|A|$ 与 $|M|$ 分别为预测与标注的斑块面积（按 NIfTI 头文件间距换算为 mm$^2$），面积误差定义为
 
-**表 1.** 第一阶段模型、恒定学习率对照与分阶段微调的对比（3 个种子的均值 $\pm$ 标准差）。
+$$
+\Delta\mathrm{Area}=|A|-|M|,\qquad
+\overline{|\Delta\mathrm{Area}|}=\frac{1}{N}\sum_{i=1}^{N}\left|\Delta\mathrm{Area}_i\right|.
+\tag{12}
+$$
 
-| 数据集 | 方法 | DSC (%) | HD (mm) | $\Delta$DSC | $\Delta$HD |
-|---|---|---|---|---|---|
-| SPARC | 第一阶段 | 90.61 $\pm$ 0.09 | 0.690 $\pm$ 0.026 | — | — |
-| SPARC | +15 epoch，lr $1\times10^{-6}$ | 90.73 $\pm$ 0.13 | 0.678 $\pm$ 0.022 | +0.12 | $-0.012$ |
-| SPARC | **分阶段微调** | **90.80 $\pm$ 0.08** | **0.664 $\pm$ 0.029** | **+0.19** | **$-0.026$** |
-| Zhongnan | 第一阶段 | 92.20 $\pm$ 0.12 | 0.512 $\pm$ 0.008 | — | — |
-| Zhongnan | +15 epoch，lr $1\times10^{-6}$ | 92.34 $\pm$ 0.03 | 0.497 $\pm$ 0.015 | +0.14 | $-0.015$ |
-| Zhongnan | **分阶段微调** | **92.36 $\pm$ 0.03** | **0.492 $\pm$ 0.012** | **+0.16** | **$-0.020$** |
+DSC、ASSD、HD 与平均绝对面积误差 $\overline{|\Delta\mathrm{Area}|}$（表中 ΔArea 列）均以测试病例的均值 $\pm$ 标准差报告。
 
-恒定学习率对照表明，单纯增加优化步数大约解释了一半的 HD 下降；把学习率重新退火到 $1\times10^{-5}$ 贡献了剩余增益（Zhongnan 上 $-0.005$ mm，SPARC 上 $-0.014$ mm），并在两个数据集上取得最优结果。增益并非由少数离群病例驱动：6 组配对中有 5 组的最差 10% 病例平均 HD 下降，改善的测试病例数在 Zhongnan 为 63~95/191，在 SPARC 为 72~90/160。
+## 2 实验
 
-### 3.4 跨骨干验证
+### 2.1 数据与预处理
 
-为验证该流程不只适用于 ResNet-50 宿主，本文将同样的两阶段调度用于标准 U-Net 骨干。表 2 给出 3 个种子的结果。U-Net 上 Dice 在两个数据集上均提高（SPARC +0.42，Zhongnan +0.10）；HD 的平均变化为 SPARC $-0.010$ mm、Zhongnan $-0.005$ mm，方向为正但幅度明显小于 ResNet-50，且逐种子的 HD 方向并不完全一致（SPARC 的 s317 上 HD 反而上升）。因此，跨骨干证据主要支持 Dice 的稳定性，HD 的稳定增益仍以 ResNet-50 上 6/6 配对下降的结果为准。
+实验使用两个颈动脉超声数据集 [6]。SPARC 为本研究的单中心数据集，训练集、验证集、测试集分别为 280、70、160 幅；Zhongnan 为外部跨中心数据，对应 357、88、191 幅。两个数据集均为 100% 阳性斑块切片，不含阴性或空白切片；图像宽高比为 $3{:}2$，对应物理视野约 $8\times12$ mm。SPARC 平均每名患者 3.5 幅切片（最多 10 幅），而 Zhongnan 有 75.3% 的患者只贡献 1 幅切片，跨库比较时需要考虑这一患者采样差异。所有图像缩放至 $224\times224$，并采用 1%~99% 分位 min–max 归一化。
 
-**表 2.** 标准 U-Net 骨干上的跨骨干验证（3 个种子的均值 $\pm$ 标准差）。
+### 2.2 实验设置
 
-| 数据集 | 方法 | DSC (%) | HD (mm) |
-|---|---|---|---|
-| SPARC | 第一阶段 | 90.20 $\pm$ 0.20 | 0.736 $\pm$ 0.034 |
-| SPARC | **分阶段微调** | **90.61 $\pm$ 0.05** | **0.727 $\pm$ 0.008** |
-| Zhongnan | 第一阶段 | 91.81 $\pm$ 0.06 | 0.547 $\pm$ 0.009 |
-| Zhongnan | **分阶段微调** | **91.92 $\pm$ 0.05** | **0.542 $\pm$ 0.005** |
+分割网络为 ResNet-50（ImageNet-21k 预训练）与 DecoderCup，并在解码器每一级输出之后接入 FCCF 模块（1.2 节）。第一阶段采用 AdamW，学习率 $1\times10^{-4}$，权重衰减 0.01，余弦退火至 $1\times10^{-6}$，梯度裁剪 1.0，BCE 与 Dice 等权，训练 100 个 epoch，batch size 8，按验证集 Dice 选择模型。第二阶段仅改变学习率（$1\times10^{-5}$）、训练轮数（15）和 batch 设置（batch size 4、累积两步），其余设置不变。本文方法报告 3 次随机种子的均值，对比方法为单次训练结果。
 
-## 4 消融实验
+### 2.3 与经典网络及频域方法的对比
 
-本节考察分阶段微调的增益是否来自学习率再退火，以及它与其他第二阶段策略的差别。
+表 1 汇总 ResNet-50 骨干上的对比，表 2 汇总 U-Net 骨干上的对比。所有方法均在相同的训练设置下重新训练。BDFR-Net 使用 ResNet-50 + DecoderCup 实现；FDFUNet、XNet 与 GobletNet 使用 U-Net 实现，因此按骨干分表列出。
 
-**恒定学习率。** 如表 1 所示，在 $1\times10^{-6}$ 下继续训练 15 个 epoch 已经能降低 HD，说明部分增益来自额外优化；在此基础上把学习率重新退火到 $1\times10^{-5}$，两个数据集的 Dice 与 HD 均进一步改善，从而分离出学习率重启的贡献。
+**表 1.** ResNet-50 骨干上的经典网络与频域方法对比。
 
-**难例回放。** 第二种第二阶段方案只使用最难的 10% 病例（重复 6 次），并加入 20% 简单病例回放（TAFT）。在相同预算下，该方案使 Zhongnan 的 HD 从 0.518 mm 升至 0.545 mm，SPARC 从 0.656 mm 升至 0.694 mm，说明难例采样不如在完整训练集上继续训练。
+| 方法 | SPARC DSC (%) | SPARC ASSD | SPARC HD | SPARC ΔArea (mm²) | Zhongnan DSC (%) | Zhongnan ASSD | Zhongnan HD | Zhongnan ΔArea (mm²) |
+|---|---|---|---|---|---|---|---|---|
+| ResNet-50 + DecoderCup [1,2] | 90.52 | 0.144 | 0.687 | 1.80 | 91.73 | 0.130 | 0.560 | 1.44 |
+| DeepLabv3+ [8] | 89.14 | 0.172 | 0.94 | 2.37 | 90.97 | 0.141 | 0.61 | 1.58 |
+| BDFR-Net [10] | 90.36 | 0.147 | 0.74 | 2.18 | 92.16 | 0.122 | 0.52 | 1.41 |
+| **Ours** | **90.80** | **0.140** | **0.664** | **1.86** | **92.36** | **0.120** | **0.492** | **1.40** |
 
-**Tail-CVaR 目标。** 在第二阶段目标中加入病例级 CVaR 尾部项后，结果没有一致改善。在 U-Net 骨干上，SPARC 的 Dice/HD 从 $90.64/0.725$ 变为 $90.62/0.720$，Zhongnan 从 $91.97/0.537$ 变为 $91.87/0.550$；在 ResNet-50 骨干上，其方向在两个数据集之间也不一致。这表明本文的增益来自训练调度，而不是尾部重加权或难例挖掘。
+**表 2.** U-Net 骨干上的经典网络与频域方法对比。
 
-总体而言，分阶段微调的提升幅度不大：约 0.2 个 Dice 点和 4% 的相对 HD。这与第一阶段模型本身已经较强有关，第二阶段是在已有解的基础上做细化，而不是学习新的表示。恒定学习率对照说明其中一部分收益来自额外优化，学习率再退火贡献了其余部分。
+| 方法 | SPARC DSC (%) | SPARC ASSD | SPARC HD | SPARC ΔArea (mm²) | Zhongnan DSC (%) | Zhongnan ASSD | Zhongnan HD | Zhongnan ΔArea (mm²) |
+|---|---|---|---|---|---|---|---|---|
+| U-Net [7] | 88.80 | 0.169 | 0.848 | 2.63 | 90.58 | 0.152 | 0.712 | 1.80 |
+| U-Net++ [9] | 89.40 | 0.171 | 0.88 | 2.32 | 90.79 | 0.146 | 0.69 | 1.60 |
+| XNet [12] | 89.56 | 0.160 | 0.82 | 2.13 | 90.96 | 0.145 | 0.68 | 1.66 |
+| GobletNet [13] | 90.02 | 0.154 | 0.95 | 2.00 | 91.03 | 0.143 | 0.68 | 1.69 |
+| FDFUNet [11] | 89.98 | 0.154 | 0.76 | 2.06 | 91.45 | 0.135 | 0.59 | 1.53 |
+| **Ours** | **90.61** | **0.144** | **0.727** | **1.87** | **91.92** | **0.127** | **0.542** | **1.52** |
+
+Ours 表示 FCCF 与分阶段微调的组合。在 ResNet-50 上，Ours 的 Dice、ASSD 与 HD 均优于 ResNet-50 + DecoderCup 与 DeepLabv3+；与 BDFR-Net 相比，Dice 接近（Zhongnan 上 92.36 对 92.16），ASSD 与 HD 更低。在 U-Net 上，Ours 的 Dice、ASSD 与 HD 均为表中最低。需要注意，对比方法为单次训练结果，本文方法为 3 次运行的均值。
+
+### 2.4 分阶段微调的增益
+
+表 3 给出 FCCF 与 Ours 的对比，并在 ResNet-50 与 U-Net 两种骨干上分别验证。在 ResNet-50 上，分阶段微调在两个数据集上均提高 Dice，并在 3 个随机种子上均降低 HD。SPARC 上 HD 平均下降 0.026 mm（$-3.8\%$），Zhongnan 上下降 0.020 mm（$-3.8\%$）；Dice 分别提高 0.19 和 0.16 个百分点；ASSD 亦同向下降。
+
+**表 3.** 两种骨干上 FCCF 与 Ours 的对比（3 次运行的均值 $\pm$ 标准差）。
+
+| 骨干 | 方法 | SPARC DSC (%) | SPARC ASSD | SPARC HD | SPARC ΔArea (mm²) | Zhongnan DSC (%) | Zhongnan ASSD | Zhongnan HD | Zhongnan ΔArea (mm²) |
+|---|---|---|---|---|---|---|---|---|---|
+| ResNet-50 | FCCF | 90.61 $\pm$ 0.09 | 0.144 $\pm$ 0.001 | 0.690 $\pm$ 0.026 | 1.95 $\pm$ 0.02 | 92.20 $\pm$ 0.12 | 0.122 $\pm$ 0.002 | 0.512 $\pm$ 0.008 | 1.40 $\pm$ 0.05 |
+| ResNet-50 | **Ours** | **90.80 $\pm$ 0.08** | **0.140 $\pm$ 0.002** | **0.664 $\pm$ 0.029** | **1.86 $\pm$ 0.05** | **92.36 $\pm$ 0.03** | **0.120 $\pm$ 0.001** | **0.492 $\pm$ 0.012** | **1.40 $\pm$ 0.03** |
+| U-Net | FCCF | 90.20 $\pm$ 0.20 | 0.150 | 0.736 $\pm$ 0.034 | 2.12 $\pm$ 0.05 | 91.81 $\pm$ 0.06 | 0.129 | 0.547 $\pm$ 0.009 | 1.58 $\pm$ 0.13 |
+| U-Net | **Ours** | **90.61 $\pm$ 0.05** | **0.144** | **0.727 $\pm$ 0.008** | **1.87 $\pm$ 0.02** | **91.92 $\pm$ 0.05** | **0.127** | **0.542 $\pm$ 0.005** | **1.52 $\pm$ 0.02** |
+
+为区分第二阶段增益的来源，表 4 在 ResNet-50 上把收尾方式拆成两种：一种只延长训练、学习率保持恒定（$1\times10^{-6}$），另一种在延长训练的基础上把学习率重新退火到 $1\times10^{-5}$（即本文方法）。两者从同一第一阶段权重出发、训练相同的轮数，因此差值只反映是否重新退火。
+
+**表 4.** ResNet-50 上分阶段微调的增益来源。
+
+| 方法 | SPARC DSC (%) | SPARC ASSD | SPARC HD | Zhongnan DSC (%) | Zhongnan ASSD | Zhongnan HD |
+|---|---|---|---|---|---|---|
+| 第一阶段 | 90.61 $\pm$ 0.09 | 0.144 $\pm$ 0.001 | 0.690 $\pm$ 0.026 | 92.20 $\pm$ 0.12 | 0.122 $\pm$ 0.002 | 0.512 $\pm$ 0.008 |
+| 延长训练 | 90.73 $\pm$ 0.15 | 0.142 $\pm$ 0.004 | 0.678 $\pm$ 0.027 | 92.35 $\pm$ 0.03 | 0.120 $\pm$ 0.001 | 0.497 $\pm$ 0.018 |
+| **两阶段微调（Ours）** | **90.80 $\pm$ 0.08** | **0.140 $\pm$ 0.002** | **0.664 $\pm$ 0.029** | **92.36 $\pm$ 0.03** | **0.120 $\pm$ 0.001** | **0.492 $\pm$ 0.012** |
+
+相比第一阶段，Dice 增益的大部分已由延长训练取得：SPARC 上 0.19 个百分点中约 0.12 来自延长训练，Zhongnan 上 0.16 个百分点中约 0.15 来自延长训练。把学习率重新退火只在 SPARC 上再带来约 0.07 个百分点 Dice 与 0.014 mm HD，在 Zhongnan 上仅约 0.01 个百分点与 0.005 mm。
+
+按测试病例做配对 bootstrap（10000 次重采样），两阶段微调相对延长训练的 Dice 差异在 SPARC 与 Zhongnan 上分别为 $+0.06$ 与 $+0.01$ 个百分点，95% 置信区间均跨零；HD 差异在 SPARC 上为 $-0.014$ mm（95% CI $-0.025$ ~ $-0.004$，不含零），在 Zhongnan 上为 $-0.005$ mm（95% CI $-0.014$ ~ $+0.002$，跨零）。相对完整的第一阶段，两阶段微调的 Dice 与 HD 在配对 bootstrap 下均显著（SPARC $+0.20$ 个百分点、$-0.024$ mm；Zhongnan $+0.26$ 个百分点、$-0.023$ mm）。可见相对第一阶段的整体提升成立，但其中大部分来自额外训练轮数而非重新退火；重新退火的独立贡献主要体现在 SPARC 的边界距离。
+
+### 2.5 跨骨干验证
+
+为验证方法不只适用于 ResNet-50 宿主，本文将同样的两阶段调度用于标准 U-Net 骨干，结果列于表 3。U-Net 上 Dice 提高 0.41/0.11 个百分点，ASSD 从 0.150 降至 0.144、从 0.129 降至 0.127；HD 平均变化为 SPARC $-0.010$ mm、Zhongnan $-0.005$ mm，改善幅度小于 ResNet-50，且在部分随机种子下方向不一致。因此，跨骨干结果主要支持 Dice 与 ASSD 的稳定性，HD 的增益在 ResNet-50 上更为一致。
+
+### 2.6 结论与讨论
+
+总体而言，分阶段微调的提升幅度不大：约 0.2 个 Dice 百分点和 4% 的相对 HD 降幅。这与第一阶段模型本身已经较强有关，第二阶段是在已有解的基础上做细化，而不是学习新的表示。
+
+与表 1 和表 2 中的经典网络与频域方法相比，本文方法的特点是：不改变网络结构、不增加推理开销、不依赖难例筛选或尾部损失，只利用第一阶段收敛后的权重重新退火。其代价是需要额外 15 个 epoch 的训练时间；在 ResNet-50 上收益稳定，在 U-Net 上主要体现在 Dice 与 ASSD，HD 的改善较弱。这一差异提示，分阶段微调更适合作为强骨干上的低成本收尾步骤，而不是弱骨干上的主要增益来源。
+
+## 参考文献
+
+[1] Chen J, Mei J, Li X, Lu Y, Yu Q, Wei Q, et al. TransUNet: Rethinking the U-Net architecture design for medical image segmentation through the lens of transformers[J]. Medical Image Analysis, 2024.
+
+[2] He K, Zhang X, Ren S, Sun J. Deep residual learning for image recognition[C]//Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition (CVPR). 2016: 770-778.
+
+[3] Ridnik T, Ben-Baruch E, Noy A, Zelnik-Manor L. ImageNet-21K pretraining for the masses[C]//Advances in Neural Information Processing Systems (NeurIPS) Datasets and Benchmarks Track. 2021.
+
+[4] Loshchilov I, Hutter F. SGDR: Stochastic gradient descent with warm restarts[C]//International Conference on Learning Representations (ICLR). 2017.
+
+[5] Loshchilov I, Hutter F. Decoupled weight decay regularization[C]//International Conference on Learning Representations (ICLR). 2019.
+
+[6] Zhou R, Guo F, Azarpazhooh M R, Hashemi S, Cheng X, Spence J D, et al. Deep learning-based measurement of total plaque area in B-mode ultrasound images[J]. IEEE Journal of Biomedical and Health Informatics, 2021, 25(8): 2967-2977.
+
+[7] Ronneberger O, Fischer P, Brox T. U-Net: Convolutional networks for biomedical image segmentation[C]//Medical Image Computing and Computer-Assisted Intervention (MICCAI). 2015: 234-241.
+
+[8] Chen L C, Zhu Y, Papandreou G, Schroff F, Adam H. Encoder-decoder with atrous separable convolution for semantic image segmentation[C]//European Conference on Computer Vision (ECCV). 2018: 801-818.
+
+[9] Zhou Z, Rahman Siddiquee M M, Tajbakhsh N, Liang J. UNet++: A nested U-Net architecture for medical image segmentation[C]//Deep Learning in Medical Image Analysis and Multimodal Learning for Clinical Decision Support (DLMIA). 2018: 3-11.
+
+[10] Zhang W, Liu N, Qin Q, Huang X, Tan C, Hu W, Bai J. BDFR-Net: Boundary-aware dual-domain feature reconstruction network for fetal ultrasound image segmentation[C]//Medical Image Computing and Computer-Assisted Intervention (MICCAI). 2026.
+
+[11] Chen Y, Zhang X, Peng L, He Y, Sun F, Sun H. Medical image segmentation network based on multi-scale frequency domain filter[J]. Neural Networks, 2024, 175: 106280.
+
+[12] Zhou Y, Huang J, Wang C, Song L, Yang G. XNet: Wavelet-based low and high frequency fusion networks for fully- and semi-supervised semantic segmentation of biomedical images[C]//Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV). 2023: 21085-21096.
+
+[13] Zhou Y, Li L, Wang C, Song L, Yang G. GobletNet: Wavelet-based high-frequency fusion network for semantic segmentation of electron microscopy images[J]. IEEE Transactions on Medical Imaging, 2025, 44(2): 1058-1069.

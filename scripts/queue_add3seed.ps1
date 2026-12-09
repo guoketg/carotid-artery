@@ -3,7 +3,7 @@
 # It waits for the four-freq queue and its watchdog to finish, then runs single-process.
 param([switch]$DryRun)
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 $Root = "E:\mkl\code\python_code\carotid-artery"
 $Python = Join-Path $Root "venv\Scripts\python.exe"
 $logDir = Join-Path $Root "logs\queue"
@@ -33,19 +33,14 @@ try {
     }
 } catch {}
 
-function Get-Add3Blockers {
-    Get-CimInstance Win32_Process -Filter "name='powershell.exe'" |
-        Where-Object {
-            $_.CommandLine -match '(queue_four_freq_a0_3seed|watch_four_freq)\.ps1' -and
-            $_.ProcessId -ne $PID
-        }
-}
+. (Join-Path $PSScriptRoot "queue_priority.ps1")
+Set-QueuePriority 8
 
 if (-not $DryRun) {
-    while (Get-Add3Blockers) {
-        Write-Host "[add3] waiting for four-freq queue/watchdog to finish..."
-        Start-Sleep -Seconds 60
-    }
+    # 四方法队列（p=9）及其看门狗必须先收口。方向在这里校验：
+    # 若有人把 add3 的 p 调到 ≥9，启动即抛错，而不是静默空转（2026-12-08 互锁）。
+    Wait-ForScriptAhead -Pattern '(queue_four_freq_a0_3seed|watch_four_freq)\.ps1' `
+                        -PrioritySource 'queue_four_freq_a0_3seed.ps1' -Label 'four-freq'
     while (Get-CimInstance Win32_Process -Filter "name='python.exe'" |
         Where-Object { $_.CommandLine -match 'train\.py' }) {
         Write-Host "[add3] waiting for the last training process to exit..."
@@ -61,11 +56,16 @@ $methods = @(
 $subsets = @("SPARC", "Zhongnan")
 $seeds = @(317, 1029)
 $common = @(
+    "train.py",
     "--dataset", "Carotid", "--list_dir", "./lists/lists_official",
     "--recipe", "a0", "--img_size", "224", "--num_workers", "1",
     "--eval_test_every", "0", "--max_epochs", "100",
     "--batch_size", "8", "--grad_accum", "1"
 )
+# 2026-12-09 事故：$common 漏写 train.py，python 把 --dataset 当自身选项秒退，队列在最前面挂掉。
+# 启动即校验，宁可当场报错，也不要等到 GPU 空转半天。
+if ($common[0] -ne "train.py") { throw "作业参数必须以 train.py 开头（当前为 '$($common[0])'）" }
+if (-not (Test-Path -LiteralPath $Python)) { throw "python 不存在：$Python" }
 
 foreach ($m in $methods) {
     foreach ($subset in $subsets) {

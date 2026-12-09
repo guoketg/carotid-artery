@@ -17,7 +17,7 @@ New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $env:PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"
 
 . (Join-Path $PSScriptRoot "queue_priority.ps1")
-Set-QueuePriority 1
+Set-QueuePriority 2
 
 $statusPath = Join-Path $logDir "queue_repro_zn_status.csv"
 if (-not (Test-Path $statusPath)) {

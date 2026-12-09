@@ -25,6 +25,7 @@ param(
 
 $ErrorActionPreference = "Continue"
 . (Join-Path $PSScriptRoot "queue_priority.ps1")
+Set-QueuePriority 2
 
 $logDir = Join-Path $Root "logs\queue"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null

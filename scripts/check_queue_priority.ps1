@@ -55,7 +55,7 @@ if ($Static) {
         }
 
         if (-not $registered) {
-            Add-Err "$($f.Name)：参与了互斥但没登记在 queue_priority.ps1 的优先级表里（会被当成 p=10）"
+            Add-Err "$($f.Name)：参与了互斥但没登记在 queue_priority.ps1 的优先级表里（会被当成未登记 p=1，随时可能与其它队列成环）"
             continue
         }
         if ($null -eq $declared) {

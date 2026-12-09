@@ -26,6 +26,15 @@
 #      修法：Get-QueuePriorityTable 每次按文件 mtime 重读表（后补的表项对已启动队列也可见）；
 #             UnknownQueuePriority 降到 1（低于表中最小登记值 5），未登记队列永远只等、不抢。
 #
+#   ④ 2026-12-08 第五次互锁（空转 3h20m，04:26 收口后一直不开下一臂）：
+#      queue_four_freq_a0_3seed 与 queue_add3seed 都**没登记**，同为 p=1，
+#      同级按 PID 分先后 → add3（PID 更小）压住 four_freq；而 add3 又手写等待 four_freq 收口。
+#      两个缺陷叠加：①未登记是静默降级；②手写等待绕过了全序。
+#      修法（结构性，不再逐次补登记）：
+#        1) 载入即自检：参与互斥却没登记的队列，启动第一秒就报错并给出要粘贴的表行；
+#        2) 显式等待统一走 Wait-ForScriptAhead，启动时校验「只能等优先级更高的一方」；
+#        3) 于是两类等待边都严格指向全序更高的一方 ⇒ 等待图无环，互锁在结构上不可能。
+#
 # 用法（队列脚本里）：
 #   . (Join-Path $PSScriptRoot "queue_priority.ps1")
 #   while (-not $DryRun -and ((Get-TrainingProcess) -or (Get-OtherQueue))) {
@@ -35,6 +44,10 @@
 #   Set-QueuePriority <n> 仍可调用，但只做一致性自检（数值以本表为准）。
 
 $script:QueuePriorityTable = @(
+    @{ pat = "queue_four_freq_a0_3seed.ps1";     p = 9 },   # 频域四方法 3-seed 补齐（BDFR/FDFUNet/XNet/Goblet × SPARC/ZN × 42/317/1029）；2026-12-08 登记：此前与 add3seed 都未登记，同为 Unknown=1 靠 PID 分先后 → 互锁空转 3.3 h
+    @{ pat = "queue_add3seed.ps1";               p = 8 },   # ResNet-50 / DeepLabv3+ 的 seed 317/1029 补齐；必须低于四方法队列（它自己已显式等待四方法收口）
+    @{ pat = "queue_attr_a0_3sw.ps1";            p = 7 },   # 单一归因臂：标准 U-Net + a0 配方 + 三个旧开关叠加（0.5CE+0.5Dice / bs4+ga2 / 末轮）；低于 add3seed（2026-12-09 用户指派）
+    @{ pat = "queue_bdou.ps1";                   p = 6 },   # B-DoU 损失（Sun et al., MICCAI 2023）单 seed 快速筛选：R50 FGR-Cross split × SPARC × seed42；低于用户已登记队列（2026-12-09 用户指派「先做单 seed 快速验证」）
     @{ pat = "queue_unc_gate.ps1";               p = 0 },   # 不确定性门控叠加臂（2026-12-07 用户指派「加上来试一下」）；p=0 表示让出所有已登记/未登记队列，最后接卡
     @{ pat = "queue_attr_stack.ps1";             p = 3 },   # 旧协议去掉 legacy 预处理后的叠加归因臂（2026-12-07 用户指派「现在要叠加了」）；高于不确定性门控，先接卡
     @{ pat = "queue_a0_topk_dose.ps1";           p = 13 },  # topk 剂量/时程/形状八臂（用户 2026-11-30「权重起始小末段大」+「远端梯度对比」+「SPARC 也验证」）；排在 topk 六臂之后
@@ -84,6 +97,8 @@ $script:QueuePriorityTable = @(
     @{ pat = "queue_c2d_tu_lap_rhd.ps1";         p = 14 },  # 完整 TransUNet 上的 DDBE+lap(+RHD I2)（用户 2026-11-19 显式授权解封）
     @{ pat = "queue_c2d_tu_ddbe_fgr_rhd.ps1";    p = 13 },  # 完整 TransUNet 上 DDBE(lapf)+FGR+RHD 九臂（用户 2026-11-27 指派；两库全归因）
     @{ pat = "queue_c2d_cross_center_matrix.ps1"; p = 2 },  # 跨中心矩阵（纯推理）；刻意最低，永不阻塞训练
+    @{ pat = "queue_a0_fd_cbam.ps1";             p = 2 },   # 历史队列（FD-CBAM 消融，已收口）；2026-12-08 补登记，避免未登记 p=1 与其它未登记队列成环
+    @{ pat = "queue_repro_zn.ps1";               p = 2 },   # 历史队列（Zhongnan 复现，已收口）；2026-12-08 补登记，同上
     @{ pat = "queue_c2d_rhd_r50_term.ps1";       p = 16 },  # RHD term 补齐：h / ah 在默认 ResNet50（R50+DecoderCup）上（用户 2026-11-19 直接指派）
     @{ pat = "queue_c2d_distloss_unet.ps1";      p = 20 },  # U-Net 距离类损失机制筛选（剩余两臂）
     @{ pat = "queue_c2d_cvartail_r50_3seed_zn.ps1"; p = 15 },  # R50 cvartail 补 seed / 中南（最低一档，排链末）
@@ -307,6 +322,69 @@ function Get-BlockReason {
     }
     if ($parts.Count -eq 0) { return "none" }
     return ($parts -join ' | ')
+}
+
+# ---------------------------------------------------------------------------
+# 显式等待（等另一个队列 / 看门狗收口）的唯一入口。
+# 规则：只允许「低优先级的等高优先级的」。通用的 Get-PreemptingQueue 本来就只让低等高的，
+# 所以只要显式等待也满足同一方向，等待边全部严格指向全序更高的一方 ⇒ 等待图不可能有环。
+# 违反方向时立刻抛错（启动第一秒暴露），而不是静默等上几个小时（2026-12-08 事故）。
+# ---------------------------------------------------------------------------
+function Wait-ForScriptAhead {
+    param(
+        [Parameter(Mandatory = $true)][string]$Pattern,   # 正则：被等进程的 CommandLine 特征
+        [string]$PrioritySource = $Pattern,               # 用谁的优先级衡量被等者（看门狗填其主队列）
+        [int]$PollSeconds = 60,
+        [string]$Label = ""
+    )
+    $other = [int](Get-QueuePriorityOf $PrioritySource)
+    $self = [int](Get-SelfQueuePriority)
+    if ($other -le $self) {
+        Write-Host ("[queue] 致命：本队列 p=$self 显式等待了 $PrioritySource（p=$other）。")
+        Write-Host "[queue] 显式等待只允许指向优先级更高的一方，否则等待图成环（2026-12-08 互锁即此因）。"
+        Write-Host "[queue] 修法：把本队列在 queue_priority.ps1 里的 p 调低，或删掉手写等待改用全序。"
+        throw "wait-order violation: self p=$self waits for p=$other ($PrioritySource)"
+    }
+    if (-not $Label) { $Label = $Pattern }
+    while ($true) {
+        $p = @(Get-CimInstance Win32_Process -Filter "name='powershell.exe'" |
+               Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and ($_.CommandLine -match $Pattern) })
+        if ($p.Count -eq 0) { return }
+        Write-Host ("[{0}] 仍在运行（PID {1}），等待 {2}s..." -f $Label, (($p | ForEach-Object { $_.ProcessId }) -join ','), $PollSeconds)
+        Start-Sleep -Seconds $PollSeconds
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 载入即自检：本进程若是 queue_*.ps1（-File 调用），却没有登记优先级 → 直接失败。
+# 未登记只会静默拿 p=1，与另一个未登记队列靠 PID 分先后，是 2026-11-15 / 2026-12-08 两次互锁的成因。
+# 这里宁可启动即报错并给出可粘贴的表行，也不允许它带着不确定的顺序跑一夜。
+# ---------------------------------------------------------------------------
+function Get-SelfQueueScriptName {
+    $cl = $null
+    for ($i = 0; $i -lt 3 -and -not $cl; $i++) {
+        try {
+            $me = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop
+            if ($me) { $cl = $me.CommandLine }
+        } catch { }
+        if (-not $cl) { Start-Sleep -Milliseconds 200 }
+    }
+    if (-not $cl) { return $null }
+    if ($cl -like "*check_queue_*") { return $null }   # 自检 / 健康检查工具，不参与互斥
+    if ($cl -notmatch '-File\s') { return $null }      # 编辑器、交互式 dot-source 等
+    $m = [regex]::Match($cl, '(?i)queue_[^\s''"]*\.ps1')
+    if (-not $m.Success) { return $null }
+    if ($m.Value -match 'queue_priority\.ps1$') { return $null }
+    return $m.Value
+}
+
+$script:SelfScriptName = Get-SelfQueueScriptName
+if ($script:SelfScriptName -and ((Get-SelfQueuePriority) -eq [int]$script:UnknownQueuePriority)) {
+    Write-Host ("[queue] 致命：{0} 参与了互斥（dot-source queue_priority.ps1），但没登记优先级。" -f $script:SelfScriptName)
+    Write-Host ("[queue] 未登记 = 静默 p={0}，只能靠 PID 与其它未登记队列分先后，随时可能成环空转。" -f $script:UnknownQueuePriority)
+    Write-Host "[queue] 请在 scripts\queue_priority.ps1 的表里加一行（数字越大越先跑）："
+    Write-Host ("    @{{ pat = `"{0}`"; p = <n> }}," -f $script:SelfScriptName)
+    throw "未登记优先级的队列：$($script:SelfScriptName)"
 }
 
 

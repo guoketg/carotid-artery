@@ -27,6 +27,7 @@ scripts/tmp_*
 
 # 第三方参考实现（各自为独立 git 仓库，需要时从上游 clone）
 third_party/
+refs/
 
 # 论文全文提取文本，版权内容不入库
 docs/papers_txt/

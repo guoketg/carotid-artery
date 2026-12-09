@@ -1014,6 +1014,34 @@ def trainer_synapse(args, model, snapshot_path):
             seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_bd.detach())
             return l_main + bd_w * l_bd, l_ce
         seg_loss.parts = None
+    elif loss_name == 'bdou':
+        # 2026-12-09：B-DoU（Sun et al., MICCAI 2023）叠在 A0 基础项上，单变量对照。
+        # 原文是单独用 B-DoU 训练；这里沿用本项目"加项"口径（A0 + w·B-DoU），
+        # 保证与同格 A0/split 基线只差一个 B-DoU 项。
+        from utils import boundary_dou_loss
+        bdou_w = float(getattr(args, 'bdou_w', 0.5))
+        bdou_floor = float(getattr(args, 'bdou_alpha_floor', 0.0))
+        bdou_amax = float(getattr(args, 'bdou_alpha_max', 0.8))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_bd = boundary_dou_loss(out, label, alpha_floor=bdou_floor, alpha_max=bdou_amax)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_bd.detach())
+            return l_main + bdou_w * l_bd, l_ce
+        seg_loss.parts = None
+    elif loss_name == 'skelrecall':
+        # 2026-12-09：Skeleton Recall（Kirchhoff et al., ECCV 2024）叠在 A0 基础项上。
+        # 骨架由 GT 在 CPU 上算（skimage），不参与梯度；与同格 split 基线只差这一个附加项。
+        from utils import soft_skeleton_recall_loss
+        sr_w = float(getattr(args, 'skelrecall_w', 0.5))
+        sr_tube = int(getattr(args, 'skelrecall_tube', 2))
+
+        def seg_loss(out, label):
+            l_main, l_ce, l_dice = bce_dice_sum_parts(out, label)
+            l_sr = soft_skeleton_recall_loss(out, label, tube_radius=sr_tube)
+            seg_loss.parts = (l_ce.detach(), l_dice.detach(), l_sr.detach())
+            return l_main + sr_w * l_sr, l_ce
+        seg_loss.parts = None
     elif loss_name == 'bw_ce_dice':
         # 2026-12-01：A0 基础项 + GT 边界带加权 CE（只动 CE 的逐像素权重，单变量）。
         from utils import BoundaryWeightedCELoss
@@ -1513,7 +1541,7 @@ def trainer_synapse(args, model, snapshot_path):
             if cons_state['l_cons'] is not None:
                 writer.add_scalar('info/loss_cons', cons_state['l_cons'], iter_num)
             rhd_parts = getattr(seg_loss, 'parts', None)
-            has_parts = loss_name in ('rhd', 'cvartail', 'mom', 'bdice', 'rhdcvar',
+            has_parts = loss_name in ('rhd', 'cvartail', 'mom', 'bdice', 'bdou', 'skelrecall', 'rhdcvar',
                                       'chamfer', 'cpd', 'hdnext', 'tailcvar') and rhd_parts is not None
             if has_parts:
                 writer.add_scalar('info/loss_%s' % loss_name, rhd_parts[2], iter_num)

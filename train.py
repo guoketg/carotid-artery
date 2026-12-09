@@ -224,7 +224,7 @@ parser.add_argument('--fds', type=int, default=0,
 parser.add_argument('--loss', type=str, default='ce_dice',
                     choices=['ce_dice', 'ce_dice46', 'ce_dice_unc', 'weave5', 'weave4',
                              'bce_wiou', 'bce_iou_dice', 'focal', 'tversky', 'boundary',
-                             'mom', 'bdice', 'farfp', 'bndsoft', 'cvartail', 'rhd', 'rhdcvar', 'sw',
+                             'mom', 'bdice', 'bdou', 'skelrecall', 'farfp', 'bndsoft', 'cvartail', 'rhd', 'rhdcvar', 'sw',
                              'bce_dice', 'bce_dice_sum', 'bw_ce_dice', 'otbl',
                              'otblu', 'otblv', 'otblsb', 'otblhd', 'cahl', 'surfdice', 'mmd', 'actcont',
                              'bures', 'mw1', 'chamfer', 'cpd', 'singr', 'dna', 'hdnext',
@@ -244,6 +244,10 @@ parser.add_argument('--loss', type=str, default='ce_dice',
                          'mom = A0 基础项 + mom_w·全局形状矩匹配（面积/质心/二阶矩，2026-11-27）；'
                          'bdice = A0 基础项 + bdice_w·容差带边界 Dice（只在 GT 轮廓 tau 带内算，'
                          'boundary-IoU 软版，2026-11-27）；'
+                         'bdou = A0 基础项 + bdou_w·B-DoU（Sun et al., MICCAI 2023，'
+                         '(G∪P−G∩P)/(G∪P−α·G∩P)，α 由目标尺寸自适应，2026-12-09）；'
+                         'skelrecall = A0 基础项 + skelrecall_w·Skeleton Recall（Kirchhoff et al., '
+                         'ECCV 2024，GT 管道骨架的 soft recall，2026-12-09）；'
                          'bw_ce_dice = A0 基础项 + GT 边界带加权 CE（--cbw_lambda/--cbw_radius，2026-12-01）')
 parser.add_argument('--sw_mode', type=str, default='', choices=['', 'echo', 'cnr', 'both',
                     'cluster_slice', 'cluster_patient'],
@@ -487,6 +491,20 @@ parser.add_argument('--bdice_w', type=float, default=0.5,
 parser.add_argument('--bdice_tau', type=int, default=2,
                     help='bdice 的容差半径（像素）：GT 轮廓内外各 tau 像素组成计分带；'
                          'tau=1 等价 3x3 内外环，tau=2 容忍标注抖动')
+parser.add_argument('--bdou_w', type=float, default=0.5,
+                    help='bdou 损失权重（2026-12-09）：B-DoU 值域 [0,1]，与 Dice 同量纲；'
+                         '0.5 时与 A0 的 Dice 项（1.0）同数量级')
+parser.add_argument('--bdou_alpha_floor', type=float, default=0.0,
+                    help='bdou 自适应 α 的下界：α = max(min(1−2C/S, alpha_max), floor)；'
+                         '细结构 2C/S>1 时被夹到 floor（默认 0）')
+parser.add_argument('--bdou_alpha_max', type=float, default=0.8,
+                    help='bdou 自适应 α 的上截断（官方实现 min(α,0.8)，默认 0.8；'
+                         '原文 Eq.3 为 1−2C/S，官方额外截断到 0.8）')
+parser.add_argument('--skelrecall_w', type=float, default=0.5,
+                    help='skelrecall 损失权重（2026-12-09）：Skeleton Recall 值域约 [-1,0]；'
+                         '0.5 与 A0 的 Dice 项（1.0）同数量级')
+parser.add_argument('--skelrecall_tube', type=int, default=2,
+                    help='skelrecall 管道骨架膨胀半径（官方默认 2，菱形核）')
 parser.add_argument('--fdfunet_variant', type=str, default='full', choices=['full', 'unetstar'],
                     help='full = 完整 FDFUNet（DRDAC + MFDF + ASCA）；unetstar = 论文同构基线 UNet*')
 parser.add_argument('--fdfunet_ablate', type=str, default='',
@@ -1103,6 +1121,16 @@ if args.bdice_w < 0:
     parser.error('--bdice_w 必须 >= 0')
 if args.bdice_tau < 1:
     parser.error('--bdice_tau 必须 >= 1（0 会让计分带为空）')
+if args.bdou_w < 0:
+    parser.error('--bdou_w 必须 >= 0')
+if not (0.0 <= args.bdou_alpha_floor < 1.0):
+    parser.error('--bdou_alpha_floor 必须落在 [0,1)')
+if not (0.0 < args.bdou_alpha_max <= 1.0):
+    parser.error('--bdou_alpha_max 必须落在 (0,1]')
+if args.skelrecall_w < 0:
+    parser.error('--skelrecall_w 必须 >= 0')
+if args.skelrecall_tube < 0:
+    parser.error('--skelrecall_tube 必须 >= 0')
 if args.loss == 'sw':
     if not args.sw_mode:
         parser.error('--loss sw 需要 --sw_mode echo/cnr/both')
@@ -1415,6 +1443,10 @@ if __name__ == "__main__":
                 snapshot_path += '_W%s' % args.mom_w
             if args.loss == 'bdice':
                 snapshot_path += '_T%dW%s' % (args.bdice_tau, args.bdice_w)
+            if args.loss == 'bdou':
+                snapshot_path += '_W%s' % args.bdou_w
+            if args.loss == 'skelrecall':
+                snapshot_path += '_T%dW%s' % (args.skelrecall_tube, args.skelrecall_w)
             if args.loss == 'sw':
                 snapshot_path += '_sw' + args.sw_mode
             if args.loss == 'chamfer':
