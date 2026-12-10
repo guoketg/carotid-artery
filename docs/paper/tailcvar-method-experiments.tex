@@ -141,12 +141,12 @@ DSC、ASSD、HD 与平均绝对面积误差 $\overline{|\Delta\mathrm{Area}|}$�
     XNet [12] & 89.56 $\pm$ 0.09 & 0.161 $\pm$ 0.002 & 0.819 $\pm$ 0.022 & 2.13 $\pm$ 0.16 & 90.97 $\pm$ 0.05 & 0.144 $\pm$ 0.001 & 0.675 $\pm$ 0.036 & 1.66 $\pm$ 0.02 \\
     GobletNet [13] & 90.02 $\pm$ 0.16 & 0.154 $\pm$ 0.002 & 0.949 $\pm$ 0.146 & 2.00 $\pm$ 0.08 & 91.03 $\pm$ 0.10 & 0.143 $\pm$ 0.001 & 0.680 $\pm$ 0.025 & 1.69 $\pm$ 0.14 \\
     FDFUNet [11] & 89.98 $\pm$ 0.06 & 0.154 $\pm$ 0.002 & 0.760 $\pm$ 0.017 & 2.06 $\pm$ 0.10 & 91.45 $\pm$ 0.12 & 0.135 $\pm$ 0.002 & 0.592 $\pm$ 0.003 & 1.53 $\pm$ 0.03 \\
-    \textbf{Ours} & \textbf{90.61 $\pm$ 0.04} & \textbf{0.144 $\pm$ 0.001} & \textbf{0.727 $\pm$ 0.008} & \textbf{1.87 $\pm$ 0.03} & \textbf{91.91 $\pm$ 0.05} & \textbf{0.127 $\pm$ 0.001} & \textbf{0.542 $\pm$ 0.005} & \textbf{1.52 $\pm$ 0.02} \\
+    \textbf{Ours} & \textbf{90.43 $\pm$ 0.18} & \textbf{0.147 $\pm$ 0.003} & \textbf{0.756 $\pm$ 0.043} & \textbf{1.97 $\pm$ 0.08} & \textbf{91.91 $\pm$ 0.13} & \textbf{0.128 $\pm$ 0.002} & \textbf{0.561 $\pm$ 0.023} & \textbf{1.51 $\pm$ 0.03} \\
     \bottomrule
   \end{tabular}}
 \end{table}
 
-Ours 表示 FCCF 与分阶段微调的组合。在 ResNet-50 上，Ours 的 Dice、ASSD 与 HD 均优于 ResNet-50 + DecoderCup 与 DeepLabv3+；与 BDFR-Net 相比，Dice 接近（Zhongnan 上 92.36 对 92.16），ASSD 与 HD 更低。在 U-Net 上，Ours 的 Dice、ASSD 与 HD 均为表中最低。表中各方法均报告 3 次随机运行的均值 $\pm$ 标准差。
+Ours 表示 FCCF 与分阶段微调的组合。在 ResNet-50 上，Ours 的 Dice、ASSD 与 HD 均优于 ResNet-50 + DecoderCup 与 DeepLabv3+；与 BDFR-Net 相比，Dice 接近（Zhongnan 上 92.36 对 92.16），ASSD 与 HD 更低。在 U-Net 上，Ours 的 Dice 最高，ASSD 与 HD 最低。表内方法除 U-Net++ 外均报告 3 次随机运行的均值 $\pm$ 标准差。
 
 图~\ref{fig:qual} 给出两种数据集上的定性对比。左三列为 SPARC、右三列为 Zhongnan，每列为一例；自上而下依次为原始图像、五种对比方法、Ours 与人工标注。可以看到，UNet、UNet++、XNet 等方法在斑块边缘容易出现外溢、断裂或多出的细长结构，而 Ours 的轮廓更贴合人工标注、边界更平滑，额外的碎片明显减少。
 
@@ -195,7 +195,7 @@ SPARC 上两者高度线性相关（$r=0.974$，$p<0.001$），回归斜率为 0
 
 \begin{table}[htbp]
   \centering
-  \caption{两种骨干上 FCCF 与 Ours 的对比（除注明外为 3 次运行的均值 $\pm$ 标准差）。}
+  \caption{两种骨干上 FCCF 与 Ours 的对比（3 次运行的均值 $\pm$ 标准差）。}
   \label{tab:gain}
   \resizebox{\linewidth}{!}{%
   \begin{tabular}{ll cccc cccc}
@@ -206,15 +206,15 @@ SPARC 上两者高度线性相关（$r=0.974$，$p<0.001$），回归斜率为 0
     \midrule
     ResNet-50 & FCCF & 90.61 $\pm$ 0.09 & 0.144 $\pm$ 0.001 & 0.690 $\pm$ 0.026 & 1.95 $\pm$ 0.02 & 92.20 $\pm$ 0.12 & 0.122 $\pm$ 0.002 & 0.512 $\pm$ 0.008 & 1.40 $\pm$ 0.05 \\
     ResNet-50 & \textbf{Ours} & \textbf{90.80 $\pm$ 0.08} & \textbf{0.140 $\pm$ 0.002} & \textbf{0.664 $\pm$ 0.029} & \textbf{1.86 $\pm$ 0.05} & \textbf{92.36 $\pm$ 0.03} & \textbf{0.120 $\pm$ 0.001} & \textbf{0.492 $\pm$ 0.012} & \textbf{1.40 $\pm$ 0.03} \\
-    U-Net & FCCF & 90.42 & 0.148 & 0.736 & 1.99 & 91.87 & 0.129 & 0.541 & 1.56 \\
-    U-Net & \textbf{Ours} & \textbf{90.61 $\pm$ 0.05} & \textbf{0.144 $\pm$ 0.001} & \textbf{0.727 $\pm$ 0.008} & \textbf{1.87 $\pm$ 0.02} & \textbf{91.92 $\pm$ 0.05} & \textbf{0.127 $\pm$ 0.001} & \textbf{0.542 $\pm$ 0.005} & \textbf{1.52 $\pm$ 0.02} \\
+    U-Net & FCCF & 90.19 $\pm$ 0.19 & 0.152 $\pm$ 0.005 & 0.918 $\pm$ 0.328 & 2.06 $\pm$ 0.10 & 91.86 $\pm$ 0.10 & 0.128 $\pm$ 0.002 & 0.545 $\pm$ 0.004 & 1.52 $\pm$ 0.07 \\
+    U-Net & \textbf{Ours} & \textbf{90.43 $\pm$ 0.18} & \textbf{0.147 $\pm$ 0.003} & \textbf{0.756 $\pm$ 0.043} & \textbf{1.97 $\pm$ 0.08} & \textbf{91.91 $\pm$ 0.13} & \textbf{0.128 $\pm$ 0.002} & \textbf{0.561 $\pm$ 0.023} & \textbf{1.51 $\pm$ 0.03} \\
     \bottomrule
   \end{tabular}}
   \par\smallskip
-  {\footnotesize 注：U-Net 的 FCCF 行为 s42 单次运行；Ours 为 3 次 15 epoch 微调的均值 $\pm$ 标准差，均从该 s42 FCCF 初始化。}
+  {\footnotesize 注：U-Net 的 Ours 中，每个 seed 的 FCCF 与 15 epoch 微调一一对应；表中为 3 次运行的均值 $\pm$ 标准差。}
 \end{table}
 
-跨骨干验证方面，为验证方法不只适用于 ResNet-50 骨干，本文将同样的两阶段调度用于标准 U-Net 骨干，结果同列于表~\ref{tab:gain}。U-Net 上 Dice 提高 0.19/0.05 个百分点，ASSD 从 0.148 降至 0.144、从 0.129 降至 0.127；HD 变化为 SPARC $-0.009$ mm、Zhongnan $+0.001$ mm。跨骨干结果主要支持 Dice 与 ASSD 的小幅稳定改善，HD 的增益在 ResNet-50 上更明显。
+跨骨干验证方面，为验证方法不只适用于 ResNet-50 骨干，本文将同样的两阶段调度用于标准 U-Net 骨干，结果同列于表~\ref{tab:gain}。U-Net 上 Dice 提高 0.24/0.05 个百分点，ASSD 从 0.152 降至 0.147、从 0.128 降至 0.128；HD 均值变化为 SPARC $-0.162$ mm、Zhongnan $+0.016$ mm。需要说明，SPARC 的 HD 均值下降主要来自 s317 这个离群 seed 被修正（逐 seed 为 $-0.011/-0.493/+0.016$），Zhongnan 上 2/3 个 seed 的 HD 反而略升。因此 SFT 在 U-Net 上主要稳定 Dice，HD 的均值改善不能视为跨 seed 一致。
 
 \begin{thebibliography}{99}
 \bibitem{ref1} Chen J, Mei J, Li X, Lu Y, Yu Q, Wei Q, et al. TransUNet: Rethinking the U-Net architecture design for medical image segmentation through the lens of transformers[J]. Medical Image Analysis, 2024.
