@@ -1379,6 +1379,15 @@ def trainer_synapse(args, model, snapshot_path):
                     l_geo = l_geo + sc_w * star_convex_projection_loss(
                         logits_main, label_batch)
                 loss = loss + l_geo
+            # cbDice（Centerline Boundary Dice, MICCAI 2024）：中心线边界 Dice，
+            # 已归一化到 [0,1]，与 A0 主损失同量纲相加；默认关闭。
+            cb_w = float(getattr(args, 'cbdice_w', 0.0))
+            if cb_w > 0.0 and torch.is_tensor(logits_main):
+                from utils_cbdice import soft_cbdice_loss
+                l_cb = soft_cbdice_loss(
+                    logits_main, label_batch,
+                    iters=int(getattr(args, 'cbdice_iters', 10)))
+                loss = loss + cb_w * l_cb
             # 2026-11-28：三项「文献族」附加损失（Poly-1 / 软周长 / 边缘梯度对齐）。
             # 全部挂在主损失之外，默认权重 0；只读 logits/label/image，不改主损失结构。
             l_add = None

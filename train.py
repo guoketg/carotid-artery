@@ -401,6 +401,11 @@ parser.add_argument('--biou_w', type=float, default=0.0,
                     help='Boundary IoU 损失的叠加权重（0 表示不用）')
 parser.add_argument('--biou_band', type=int, default=3,
                     help='Boundary IoU 的边界带宽（像素）')
+parser.add_argument('--cbdice_w', type=float, default=0.0,
+                    help='cbDice（Centerline Boundary Dice, MICCAI 2024）的叠加权重；'
+                         '0 = 关闭。损失值为 1+cbdice，落在 [0,1]，与 A0 主损失同量纲相加')
+parser.add_argument('--cbdice_iters', type=int, default=10,
+                    help='cbDice 形态学软骨架的迭代次数（官方默认 10）')
 parser.add_argument('--curv_w', type=float, default=0.0,
                     help='level-set 曲率正则的叠加权重')
 parser.add_argument('--norm_w', type=float, default=0.0,
