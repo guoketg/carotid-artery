@@ -1,0 +1,5 @@
+priority,name,args
+20,attr-cedice,train.py --dataset Carotid --list_dir ./lists/lists_official --recipe a0 --seed 42 --batch_size 8 --grad_accum 1 --eval_test_every 0 --arch unet --unet_style plain --unet_base 64 --subset SPARC --loss ce_dice --tag attr_cedice
+20,attr-a0-ctrl,train.py --dataset Carotid --list_dir ./lists/lists_official --recipe a0 --seed 42 --batch_size 8 --grad_accum 1 --eval_test_every 0 --arch unet --unet_style plain --unet_base 64 --subset SPARC --tag attr_a0
+20,attr-prep,train.py --dataset Carotid --list_dir ./lists/lists_official --recipe a0 --seed 42 --batch_size 8 --grad_accum 1 --eval_test_every 0 --arch unet --unet_style plain --unet_base 64 --subset SPARC --a0_prep 0 --tag attr_prep
+20,attr-edgebase1,E:\mkl\code\python_code\carotid-attr-edge\train.py --dataset Carotid --list_dir ./lists/lists_official --recipe a0 --seed 42 --batch_size 8 --grad_accum 1 --eval_test_every 0 --arch unet --unet_style plain --unet_base 64 --subset SPARC --edge_branch 1 --edge_branch_w 1.0 --tag eb_a0w1

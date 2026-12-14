@@ -1,0 +1,48 @@
+venv/
+__pycache__
+lists/
+logs/
+runs/
+Temp/
+
+# 本地密钥与私有产物，禁止提交
+.secrets/
+local/
+.env
+*.key
+*.dpapi
+
+# 图像/文档产物一律不进仓库（PNG/PDF/DOCX 都不上传 GitHub，仅保留在本地）
+*.pdf
+*.png
+*.docx
+~$*
+!docs/assets/**/*.pdf
+
+# 本地备份与临时工作目录
+*.bak_*
+edgeop_work/
+_tmp_*
+scripts/tmp_*
+
+# 第三方参考实现（各自为独立 git 仓库，需要时从上游 clone）
+third_party/
+refs/
+
+# 论文全文提取文本，版权内容不入库
+docs/papers_txt/
+docs/refs/
+
+# ---- 病人隐私相关：一律不得进仓库 ----
+# 原始影像（NIfTI）、病例划分清单、训练/评估产物都会带病人标识
+datasets/split/
+*.nii
+*.nii.gz
+*.dcm
+patient*
+case*
+*.pth
+*.pt
+*.npz
+model/
+pdf/

@@ -1,0 +1,2 @@
+priority,name,args
+0,OTBLU-R50-SPARC,train.py --dataset Carotid --list_dir ./lists/lists_official --recipe a0 --seed 42 --batch_size 8 --grad_accum 1 --max_epochs 100 --eval_test_every 0 --arch baseline --vit_layers 0 --subset SPARC --fgr 1 --fgr_pos dec --fgr_mode whole --fgr_cross 1 --fgr_band split --loss otblu --otbl_w 0.2 --otbl_k 256 --otbl_tau 16 --otbl_eps 0.1 --otbl_iters 20 --otbl_spacing_yx 0.665 --otbl_mass_tau 0.2 --tag otblur50
