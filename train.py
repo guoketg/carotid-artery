@@ -1,4 +1,4 @@
-import argparse
+﻿import argparse
 import logging
 import os
 import random
@@ -39,7 +39,7 @@ parser.add_argument('--fusion', type=str, default='none', choices=['none', 'se',
 parser.add_argument('--arch', type=str, default='baseline',
                     choices=['baseline', 'dual', 'split', 'unet', 'xnet', 'gobletnet',
                              'wmren', 'ccfr', 'fdfunet', 'weaveseg', 'unetpp', 'deeplabv3p',
-                             'pvtbdfr'],
+                             'pvtbdfr', 'swinunet', 'segnetunet'],
                     help='baseline = R50 + DecoderCup【默认 ResNet50 宿主，须显式写 --vit_layers 0】；'
                          '--vit_layers>=1 即完整 TransUNet【已封存，需 --allow_legacy_tu 1】/ '
                          'dual = 双骨干交错 + 四级双向融合 (D11) / '
@@ -1523,7 +1523,7 @@ if __name__ == "__main__":
                 snapshot_path += '_S%sW%sO%s' % (
                     args.cpd_sigma, args.cpd_w, args.cpd_outlier)
         if args.arch in ('unet', 'xnet', 'gobletnet', 'wmren', 'fdfunet', 'unetpp',
-                         'deeplabv3p', 'pvtbdfr'):
+                         'deeplabv3p', 'pvtbdfr', 'swinunet', 'segnetunet'):
             if args.arch == 'unet' and args.unet_style == 'plain':
                 # 标准 U-Net 宿主单独分目录（残差版快照一律归 _unet，不互相覆盖）
                 snapshot_path += '_punet'
@@ -1747,6 +1747,17 @@ if __name__ == "__main__":
         net = BDFRPvt(num_classes=args.num_classes,
                       pretrained=bool(args.pvt_pretrained),
                       acam=bool(args.pvt_acam)).cuda()
+    elif args.arch == 'swinunet':
+        # Swin-UNet（Cao et al. 2022）：Swin-T 编码 + patch-expanding 解码，
+        # 预训练权重来自 ImageNet（首层 patch embed 按通道求和适配单通道）
+        from networks.swin_unet import SwinUNet
+        net = SwinUNet(in_channels=1, num_classes=args.num_classes,
+                       pretrained=True).cuda()
+    elif args.arch == 'segnetunet':
+        # SegNet-U-Net：VGG16-BN 编码（ImageNet 预训练）+ U-Net 解码
+        from networks.segnet_unet import SegNetUNet
+        net = SegNetUNet(in_channels=1, num_classes=args.num_classes,
+                         pretrained=True).cuda()
     elif args.arch == 'weaveseg':
         # WeaveSeg（ICCV 2025）：U-Net 底座 + ASR + ICW，返回 {'out','sf','sb','su'}
         from networks.weaveseg import WeaveSeg
