@@ -610,3 +610,13 @@ ep200 指标（Dice / ASSD / HD、参数量、训练耗时）**完整表见 [res
 - 变化：R50 的 Ours 由 90.65/92.38 变为 90.75/92.35，HD 0.716→0.695；U-Net 的 Ours 由 90.22/91.56
   变为 90.08/91.54，HD 0.758→0.799。表 1、表 2、表 4、表 7 与 2.3/2.4/2.6 已同步；
   U-Net 的 HD 不再低于 FDFUNet（0.799 对 0.783），2.3 与 2.4 的措辞已改。
+
+## 2026-12-16 表 3 与图 3/图 4 回填（Ours R50 s42 逐例面积）
+
+- 新增 scripts\analyze_area_agreement.py：把 metrics.csv 的 delta_area（原网格 mm^2）与标签 NIfTI 面积相加，
+  重算 Pearson r、OLS 回归、平均偏差与 95% LoA，并可输出散点+BA 图。
+- 结果：SPARC n=160，r=0.970，y=0.943x+1.48，偏差 +0.29，LoA [-5.64,+6.22]；
+  Zhongnan n=191，r=0.984，y=1.001x+0.03，偏差 +0.06，LoA [-4.04,+4.15]。
+  另两 seed：SPARC r=0.9695/0.9700、Zhongnan r=0.9832/0.9808，偏差量级一致。
+- 图 3/图 4 已生成到 docs\paper\figs\（本地；.gitignore 仍排除 *.png，未入库）。
+- 2.3 的 Wilcoxon p 值复核：Ours vs U-Net 3.7e-13/3.7e-18，vs U-Net++ 1.4e-9/2.4e-16，p<1e-6 的表述仍成立。
