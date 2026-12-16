@@ -620,3 +620,5 @@ ep200 指标（Dice / ASSD / HD、参数量、训练耗时）**完整表见 [res
   另两 seed：SPARC r=0.9695/0.9700、Zhongnan r=0.9832/0.9808，偏差量级一致。
 - 图 3/图 4 已生成到 docs\paper\figs\（本地；.gitignore 仍排除 *.png，未入库）。
 - 2.3 的 Wilcoxon p 值复核：Ours vs U-Net 3.7e-13/3.7e-18，vs U-Net++ 1.4e-9/2.4e-16，p<1e-6 的表述仍成立。
+
+- 2026-12-17 02:20：WMREN 6 臂完成（bs16、ce_dice46、A0 100ep）：SPARC 89.28±0.18 / 0.164 / 0.883 / 2.20；Zhongnan 91.45±0.11 / 0.134 / 0.570 / 1.53。已回填表 2 并加表注（WMREN 为 bs16，与 XNet 等的 bs8 不同）。

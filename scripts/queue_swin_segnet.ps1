@@ -62,22 +62,10 @@ if (-not (Test-Path $statusPath)) { 'job,log,exit_code' | Out-File -FilePath $st
 $done = @{}
 Import-Csv $statusPath | ForEach-Object { if ($_.exit_code -eq '0') { $done[$_.job] = $true } }
 
-# 每个网络的 batch 配置：先按 bs16 冒烟，失败回退 bs8+ga2
+# 每个网络固定 bs16：2026-12-17 冒烟实测 swinunet 峰值 4244 MiB、segnetunet 3608 MiB（均 bs16、224²），显存充足
 $cfg = @{}
 foreach ($arch in 'swinunet', 'segnetunet') {
-    $bs, $ga = 16, 1
-    if (-not $done.ContainsKey("smoke16_$arch")) {
-        Wait-GpuFree
-        $r = Invoke-Run "smoke16_$arch" ($baseArgs + @('--max_epochs', '1', '--batch_size', '16',
-                '--grad_accum', '1', '--subset', 'SPARC', '--seed', '42', '--arch', $arch,
-                '--tag', "smoke16_$arch"))
-        Add-Content -Path $statusPath -Value ("smoke16_{0},{1},{2}" -f $arch, $r.log, $r.code) -Encoding utf8
-        if ($r.code -ne 0) { $bs, $ga = 8, 2; Write-Output "[fallback] $arch -> bs8+ga2" }
-        else { Write-Output "[ok] $arch -> bs16+ga1" }
-    } else {
-        $bs, $ga = 16, 1
-    }
-    $cfg[$arch] = @{ bs = $bs; ga = $ga }
+    $cfg[$arch] = @{ bs = 16; ga = 1 }
 }
 
 foreach ($arch in 'swinunet', 'segnetunet') {

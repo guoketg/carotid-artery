@@ -1852,7 +1852,7 @@ if __name__ == "__main__":
                       unc_gate=bool(args.unc_gate), unc_gate_ew=args.unc_gate_ew,
                    unc_gate_mfloor=args.unc_gate_mfloor,
                    raf=bool(args.raf), raf_c=args.raf_c, raf_pool=args.raf_pool).cuda()
-    if args.arch not in ('ccfr', 'xnet', 'gobletnet') and not args.no_pretrain:
+    if args.arch not in ('ccfr', 'xnet', 'gobletnet', 'swinunet', 'segnetunet') and not args.no_pretrain:
         if args.arch == 'wmren' and args.wmren_enc in ('r50', 'r50deep', 'r50wrmm', 'r50seq'):
             # wmren 的 load_from 是空操作（WRMM 无可迁移形状）；R50 编码器臂单独吃 R50 那部分权重
             net.load_r50(weights=np.load(config_vit.pretrained_path))
