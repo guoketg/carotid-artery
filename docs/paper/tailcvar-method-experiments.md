@@ -93,7 +93,7 @@ DSC、ASSD、HD 与平均绝对面积误差 $\overline{|\Delta\mathrm{Area}|}$�
 
 ### 2.3 我们方法的性能
 
-表 1 汇总 ResNet-50 骨干上的对比，表 2 汇总 U-Net 骨干上的对比。所有方法均在相同的训练设置下重新训练。BDFR-Net 使用 ResNet-50 + DecoderCup 实现（其原文 PVTv2-B2 骨干的版本见 2.6 表 7），FreqFusion 在此接在 DecoderCup 的融合点（其 U-Net 宿主版本亦见 2.6）；FDFUNet、XNet 与 GobletNet 使用 U-Net 实现，因此按骨干分表列出。表 1、表 2 与表 4 的数值为本机（RTX 3090）2026-12-10/12 的复现结果，所有方法均为 3 个随机种子（s42/317/1029）的均值 $\pm$ 标准差；表 2 中 XNet、GobletNet 与 FDFUNet 因显存限制改用有效 batch 16 的 batch size 8 + 梯度累积 2（见表注）；表 3 的面积一致性尚待重算。
+表 1 汇总 ResNet-50 骨干上的对比，表 2 汇总 U-Net 骨干上的对比。所有方法均在相同的训练设置下重新训练。BDFR-Net 使用 ResNet-50 + DecoderCup 实现（其原文 PVTv2-B2 骨干的版本见 2.6 表 7），FreqFusion 在此接在 DecoderCup 的融合点（其 U-Net 宿主版本亦见 2.6）；FDFUNet、XNet 与 GobletNet 使用 U-Net 实现，因此按骨干分表列出。表 1、表 2 与表 4 的数值为本机（RTX 3090）2026-12-10 至 12-17 的复现结果，所有方法均为 3 个随机种子（s42/317/1029）的均值 $\pm$ 标准差；表 2 中 XNet、GobletNet 与 FDFUNet 因显存限制改用有效 batch 16 的 batch size 8 + 梯度累积 2（见表注）。
 
 **表 1.** ResNet-50 骨干上的经典网络与频域方法对比。
 
