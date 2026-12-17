@@ -129,7 +129,7 @@ class Mlp(nn.Module):
 class Embeddings(nn.Module):
     """Construct the embeddings from patch, position embeddings.
     """
-    def __init__(self, config, img_size, in_channels=3):
+    def __init__(self, config, img_size, in_channels=3, fcanet=False):
         super(Embeddings, self).__init__()
         self.hybrid = None
         self.config = config
@@ -149,7 +149,7 @@ class Embeddings(nn.Module):
         if self.hybrid:
             self.hybrid_model = ResNetV2(block_units=config.resnet.num_layers,
                                          width_factor=config.resnet.width_factor,
-                                         in_channels=in_channels)
+                                         in_channels=in_channels, fcanet=fcanet)
             in_channels = self.hybrid_model.width * 16
         self.patch_embeddings = Conv2d(in_channels=in_channels,
                                        out_channels=config.hidden_size,
@@ -254,9 +254,9 @@ class Encoder(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, config, img_size, vis, in_channels=3):
+    def __init__(self, config, img_size, vis, in_channels=3, fcanet=False):
         super(Transformer, self).__init__()
-        self.embeddings = Embeddings(config, img_size=img_size, in_channels=in_channels)
+        self.embeddings = Embeddings(config, img_size=img_size, in_channels=in_channels, fcanet=fcanet)
         self.encoder = Encoder(config, vis)
 
     def forward(self, input_ids):
@@ -587,12 +587,13 @@ class VisionTransformer(nn.Module):
                  fd_mfea=False, fd_fgbr=False, cbam=0, head_hr=False,
                  sdf="none", sdf_tau=12.0, ds=False, abl=False,
                  dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0, dec_wrmm_nolf=0,
-                 unc_gate=0, unc_gate_ew=0.5, unc_gate_mfloor=0.1):
+                 unc_gate=0, unc_gate_ew=0.5, unc_gate_mfloor=0.1,
+                 fcanet=False):
         super(VisionTransformer, self).__init__()
         self.num_classes = num_classes
         self.zero_head = zero_head
         self.classifier = config.classifier
-        self.transformer = Transformer(config, img_size, vis, in_channels=3)
+        self.transformer = Transformer(config, img_size, vis, in_channels=3, fcanet=fcanet)
         # bdfr_v2：BDFR-Net 忠实解码器（DDBE×4 + ACAM skip 加性融合）
         self.bdfr_v2 = bdfr_v2
         if bdfr_v2:

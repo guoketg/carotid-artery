@@ -9,6 +9,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from networks.fcanet import MultiSpectralAttentionLayer
+
 
 def np2th(weights, conv=False):
     """Possibly convert HWIO to OIHW.
@@ -47,7 +49,7 @@ class PreActBottleneck(nn.Module):
     """Pre-activation (v2) bottleneck block.
     """
 
-    def __init__(self, cin, cout=None, cmid=None, stride=1):
+    def __init__(self, cin, cout=None, cmid=None, stride=1, fcanet=False):
         super().__init__()
         cout = cout or cin
         cmid = cmid or cout//4
@@ -59,6 +61,10 @@ class PreActBottleneck(nn.Module):
         self.gn3 = nn.GroupNorm(32, cout, eps=1e-6)
         self.conv3 = conv1x1(cmid, cout, bias=False)
         self.relu = nn.ReLU(inplace=True)
+        # FcaNet（ICCV 2021）：在残差相加前对 conv3 输出做多谱通道注意力（同 SENet 位置）
+        self.fcanet = bool(fcanet)
+        if self.fcanet:
+            self.fca = MultiSpectralAttentionLayer(cout, dct_h=7, dct_w=7, reduction=16)
 
         if (stride != 1 or cin != cout):
             # Projection also with pre-activation according to paper.
@@ -77,6 +83,8 @@ class PreActBottleneck(nn.Module):
         y = self.relu(self.gn1(self.conv1(x)))
         y = self.relu(self.gn2(self.conv2(y)))
         y = self.gn3(self.conv3(y))
+        if self.fcanet:
+            y = self.fca(y)
 
         y = self.relu(residual + y)
         return y
@@ -120,8 +128,9 @@ class PreActBottleneck(nn.Module):
 class ResNetV2(nn.Module):
     """Implementation of Pre-activation (v2) ResNet mode."""
 
-    def __init__(self, block_units, width_factor, in_channels=3):
+    def __init__(self, block_units, width_factor, in_channels=3, fcanet=False):
         super().__init__()
+        self.fcanet = bool(fcanet)
         width = int(64 * width_factor)
         self.width = width
         self.in_channels = in_channels
@@ -135,16 +144,16 @@ class ResNetV2(nn.Module):
 
         self.body = nn.Sequential(OrderedDict([
             ('block1', nn.Sequential(OrderedDict(
-                [('unit1', PreActBottleneck(cin=width, cout=width*4, cmid=width))] +
-                [(f'unit{i:d}', PreActBottleneck(cin=width*4, cout=width*4, cmid=width)) for i in range(2, block_units[0] + 1)],
+                [('unit1', PreActBottleneck(cin=width, cout=width*4, cmid=width, fcanet=self.fcanet))] +
+                [(f'unit{i:d}', PreActBottleneck(cin=width*4, cout=width*4, cmid=width, fcanet=self.fcanet)) for i in range(2, block_units[0] + 1)],
                 ))),
             ('block2', nn.Sequential(OrderedDict(
-                [('unit1', PreActBottleneck(cin=width*4, cout=width*8, cmid=width*2, stride=2))] +
-                [(f'unit{i:d}', PreActBottleneck(cin=width*8, cout=width*8, cmid=width*2)) for i in range(2, block_units[1] + 1)],
+                [('unit1', PreActBottleneck(cin=width*4, cout=width*8, cmid=width*2, stride=2, fcanet=self.fcanet))] +
+                [(f'unit{i:d}', PreActBottleneck(cin=width*8, cout=width*8, cmid=width*2, fcanet=self.fcanet)) for i in range(2, block_units[1] + 1)],
                 ))),
             ('block3', nn.Sequential(OrderedDict(
-                [('unit1', PreActBottleneck(cin=width*8, cout=width*16, cmid=width*4, stride=2))] +
-                [(f'unit{i:d}', PreActBottleneck(cin=width*16, cout=width*16, cmid=width*4)) for i in range(2, block_units[2] + 1)],
+                [('unit1', PreActBottleneck(cin=width*8, cout=width*16, cmid=width*4, stride=2, fcanet=self.fcanet))] +
+                [(f'unit{i:d}', PreActBottleneck(cin=width*16, cout=width*16, cmid=width*4, fcanet=self.fcanet)) for i in range(2, block_units[2] + 1)],
                 ))),
         ]))
 

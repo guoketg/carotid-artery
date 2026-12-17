@@ -673,6 +673,10 @@ parser.add_argument('--fd_fgbr', type=int, default=0,
                     help='1 = 同四级全挂 FGBR：两级高频逐级降维出 8×min(64,C) 维边界原型，'
                          'Q 来自空间特征、K/V 来自原型（8 头×min(128,C) 维，ω=0.2），'
                          'W_O 零初始化恒等起步')
+parser.add_argument('--fcanet', type=int, default=0, choices=[0, 1],
+                    help='FcaNet (ICCV 2021) 复现臂：R50 编码器每个 bottleneck 残差相加前接入 '
+                         'MultiSpectralAttentionLayer(top16, 7x7 tile, reduction=16)；'
+                         '仅接 --arch baseline --vit_layers 0')
 parser.add_argument('--cbam', type=int, default=0, choices=[0, 1, 2],
                     help='DDBE 的 CBAM 归因对照，只留 1×1（零初始化）+ CBAM 残差，'
                          '不建 HF/LF/CTX 频带支。1 = 标准 DecoderCup 四级输出；'
@@ -939,6 +943,14 @@ if args.fd_mfea or args.fd_fgbr:
             or args.r50_fdf != 'none'):
         parser.error('--fd_mfea/--fd_fgbr 与 --fgr/--ffusion/--bdfr_v2/'
                      '--r50_fdf 互斥（单模块移植批只变一个变量）')
+if args.fcanet:
+    # FcaNet (ICCV 2021) 复现臂：仅接 R50+DecoderCup 的 ResNet 编码器，单变量
+    if args.arch != 'baseline' or args.vit_layers != 0:
+        parser.error('--fcanet 只接 R50+DecoderCup（--arch baseline --vit_layers 0）')
+    if (args.fgr or args.ddbe or args.bdfr_v2 or args.ffusion
+            or args.r50_fdf != 'none' or args.cbam or args.eff or args.asr
+            or args.dec_wrmm or args.head_hr):
+        parser.error('--fcanet 与其它解码器改写/注意力臂互斥（单变量复现）')
 if args.cbam:
     # CBAM-only 是 DDBE 的归因对照臂：同一宿主/挂载点，只去掉频带支
     if args.arch != 'baseline' or args.vit_layers != 0:
@@ -1372,6 +1384,8 @@ if __name__ == "__main__":
             snapshot_path += '_fdmfea'
         if args.fd_fgbr:
             snapshot_path += '_fdfgbr'
+        if args.fcanet:
+            snapshot_path += '_fcanet'
         if args.cbam:
             snapshot_path += '_cbam' + str(args.cbam)
         if args.domain_loss:
@@ -1769,7 +1783,7 @@ if __name__ == "__main__":
                       brp=bool(args.brp), brp_levels=args.brp_levels,
                       brp_gate=bool(args.brp_gate), brp_control=bool(args.brp_control),
                       fd_mfea=bool(args.fd_mfea), fd_fgbr=bool(args.fd_fgbr),
-                      cbam=args.cbam,
+                      cbam=args.cbam, fcanet=bool(args.fcanet),
                       head_hr=bool(args.head_hr),
                       sdf=args.sdf, sdf_tau=args.sdf_tau,
                       ds=bool(args.ds), abl=bool(args.abl),
