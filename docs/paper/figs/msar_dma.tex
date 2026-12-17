@@ -1,0 +1,116 @@
+% MSAR / DMA encoder convolution blocks (TikZ, compile with pdflatex)
+\documentclass[tikz,border=3pt]{standalone}
+\usepackage[UTF8]{ctex}
+\usepackage{amsmath,amssymb}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+
+\definecolor{hfc}{RGB}{158,58,42}
+\definecolor{lfc}{RGB}{40,88,140}
+\definecolor{gtc}{RGB}{92,72,138}
+\definecolor{fuc}{RGB}{44,105,78}
+\definecolor{nod}{RGB}{55,55,55}
+
+\begin{document}
+\begin{tikzpicture}[font=\footnotesize, x=1mm, y=1mm, >={Latex[length=1.2mm]},
+  blk/.style={draw=nod, rounded corners=1pt, fill=white, align=center,
+              inner xsep=1.2pt, inner ysep=0.8pt, minimum height=6mm},
+  main/.style={blk, draw=lfc, fill=lfc!8},
+  dw/.style={blk, draw=hfc, fill=hfc!8},
+  dwb/.style={dw, font=\scriptsize, minimum height=4.6mm},
+  pw/.style={blk, draw=gtc, fill=gtc!8},
+  add/.style={draw=fuc, circle, fill=fuc!10, inner sep=1pt, minimum size=3.2mm},
+  arr/.style={->, line width=0.45pt},
+  arrl/.style={->, line width=0.45pt, lfc},
+  arrh/.style={->, line width=0.45pt, hfc},
+  arrg/.style={->, line width=0.45pt, gtc},
+  tin/.style={font=\tiny, text=black!75, inner sep=0.5pt}]
+
+%=====================================================================
+% (a) MSAR: multi-scale isotropic atrous depthwise residual
+%=====================================================================
+\begin{scope}
+  \node[blk, minimum width=6mm] (xin) at (2,8) {$x$};
+  \coordinate (sp) at (8,8);
+  \draw[arr] (xin.east) -- (sp);
+
+  % main path
+  \draw[arrl] (sp) -- (8,12) -- (12,12);
+  \node[main, minimum width=18mm] (mconv) at (21,12) {3×3 Conv};
+  \node[add] (add1) at (53.8,12) {$+$};
+
+  % auxiliary branches: rates 1, 2, 4
+  \node[dwb, minimum width=18mm] (b1) at (21,5.4) {DW 3×3,\ $r{=}1$};
+  \node[dwb, minimum width=18mm] (b2) at (21,0) {DW 3×3,\ $r{=}2$};
+  \node[dwb, minimum width=18mm] (b4) at (21,-5.4) {DW 3×3,\ $r{=}4$};
+  \foreach \b/\yy in {b1/5.4, b2/0, b4/-5.4}{
+    \draw[arrh] (sp) -- (8,\yy) -- (\b.west);
+    \draw[line width=0.45pt, hfc] (\b.east) -- (32,\yy);
+  }
+  \draw[line width=0.45pt, hfc] (32,-5.4) -- (32,5.4);
+  \node[draw=hfc, circle, fill=white, inner sep=0.9pt, minimum size=3.4mm] (sg1) at (35.2,0) {$\Sigma$};
+  \draw[arrh] (32,0) -- (sg1.west);
+
+  % pointwise projection (zero-init)
+  \node[pw, minimum width=12mm] (pw1) at (45.8,0) {1×1 Conv};
+  \node[tin, below=0.2mm of pw1] {PW，零初始化};
+  \draw[arrg] (sg1.east) -- (pw1.west);
+  \draw[arrg] (pw1.east) -- (53.8,0) -- (add1.south);
+
+  \node[main, minimum width=16mm] (bn1) at (68.8,12) {BN + ReLU};
+  \node[blk, minimum width=6mm] (y1) at (83.8,12) {$y$};
+  \draw[arrl] (mconv.east) -- (add1.west);
+  \draw[arr] (add1.east) -- (bn1.west);
+  \draw[arr] (bn1.east) -- (y1.west);
+
+  \node[anchor=south west, font=\small, inner sep=1pt] at (-2,17.5) {\textbf{(a)} MSAR-Conv};
+  \node[anchor=north west, font=\scriptsize, text=black!70, inner sep=1pt] at (-2,-10.2)
+    {主路 3×3 保容量；支路各向同性 $r{=}1,2,4$ 逐深度卷积求和};
+\end{scope}
+
+%=====================================================================
+% (b) DMA: directional multi-scale atrous depthwise residual
+%=====================================================================
+\begin{scope}[xshift=96mm]
+  \node[blk, minimum width=6mm] (xin) at (2,8) {$x$};
+  \coordinate (sp) at (8,8);
+  \draw[arr] (xin.east) -- (sp);
+
+  \draw[arrl] (sp) -- (8,12) -- (12,12);
+  \node[main, minimum width=18mm] (mconv) at (21,12) {3×3 Conv};
+  \node[add] (add1) at (54.5,12) {$+$};
+
+  % directional branches: vertical (3x1) and horizontal (1x3)
+  \node[dwb, minimum width=21mm] (b1) at (21.5,5.4) {3×1 $\parallel$ 1×3,\ $r{=}1$};
+  \node[dwb, minimum width=21mm] (b2) at (21.5,0) {3×1 $\parallel$ 1×3,\ $r{=}2$};
+  \node[dwb, minimum width=21mm] (b4) at (21.5,-5.4) {3×1 $\parallel$ 1×3,\ $r{=}4$};
+  \foreach \b/\yy in {b1/5.4, b2/0, b4/-5.4}{
+    \draw[arrh] (sp) -- (8,\yy) -- (\b.west);
+    \draw[line width=0.45pt, hfc] (\b.east) -- (32.6,\yy);
+  }
+  \draw[line width=0.45pt, hfc] (32.6,-5.4) -- (32.6,5.4);
+  \node[draw=hfc, circle, fill=white, inner sep=0.9pt, minimum size=3.4mm] (sg1) at (35.6,0) {$\Sigma$};
+  \draw[arrh] (32.6,0) -- (sg1.west);
+
+  \node[pw, minimum width=12mm] (pw1) at (46.2,0) {1×1 Conv};
+  \node[tin, below=0.2mm of pw1] {PW，零初始化};
+  \draw[arrg] (sg1.east) -- (pw1.west);
+  \draw[arrg] (pw1.east) -- (54.5,0) -- (add1.south);
+
+  \node[main, minimum width=16mm] (bn1) at (69.5,12) {BN + ReLU};
+  \node[blk, minimum width=6mm] (y1) at (84.5,12) {$y$};
+  \draw[arrl] (mconv.east) -- (add1.west);
+  \draw[arr] (add1.east) -- (bn1.west);
+  \draw[arr] (bn1.east) -- (y1.west);
+
+  \node[anchor=south west, font=\small, inner sep=1pt] at (-2,17.5) {\textbf{(b)} DMA-Conv};
+  \node[anchor=north west, font=\scriptsize, text=black!70, inner sep=1pt] at (-2,-10.2)
+    {主路 3×3 保容量；支路方向性纵 $3{\times}1$ / 横 $1{\times}3$ 空洞逐深度卷积，$r{=}1,2,4$};
+\end{scope}
+
+% bottom formula strip
+\node[anchor=west, font=\scriptsize, text=black!75, inner sep=1pt] at (-2,-14.8)
+  {$y=\mathrm{Conv}_{3\times3}(x)+\mathrm{PW}_{1\times1}\big(\textstyle\sum_{\text{branches}}\mathrm{DW}(x)\big)$，
+   \ \ DW 为逐深度卷积（\texttt{groups}$=C$），末层 PW 零初始化使初始等价原 3×3 卷积};
+
+\end{tikzpicture}
+\end{document}

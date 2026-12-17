@@ -673,6 +673,28 @@ parser.add_argument('--fd_fgbr', type=int, default=0,
                     help='1 = 同四级全挂 FGBR：两级高频逐级降维出 8×min(64,C) 维边界原型，'
                          'Q 来自空间特征、K/V 来自原型（8 头×min(128,C) 维，ω=0.2），'
                          'W_O 零初始化恒等起步')
+parser.add_argument('--enc_conv', type=str, default='std',
+                    choices=['std', 'ds', 'as2', 'msads', 'msar', 'dma', 'pwres',
+                             'drdac', 'dmadr', 'lk', 'lk5', 'lk9', 'lk11', 'dmalink',
+                             'dma8', 'lka', 'dma_deep', 'dma_shallow'],
+                    help='--arch unet --unet_style plain 编码器卷积替换：std=原版 3×3；'
+                         'ds=逐深度可分离；as2=空洞(dilation=2)逐深度可分离；'
+                         'msads=多尺度空洞(rate=1/2/4)逐深度可分离；'
+                         'msar=标准 3×3 主路 + 多尺度空洞可分离残差支路（保容量）；'
+                         'dma=标准 3×3 主路 + 方向性多尺度空洞残差支路（纵/横 k×1、1×k，rate=1/2/4）；'
+                         'pwres=参数匹配对照：标准 3×3 主路 + 零初始化逐点 1×1 残差支路；'
+                         'drdac=FDFUNet Eq.(1)：3×3 + 内残差(PW(X1+ASSConv(X1))) + 外层 concat+1×1；'
+                         'dmadr=DRDAC 骨架 + DMA 方向性多尺度空洞支路；'
+                         'lk/lk5/lk9/lk11=标准 3×3 主路 + k×k 深度大核残差支路（零初始化 PW）；'
+                         'dmalink=DMA 方向支路 + 7×7 深度大核混合残差；dma8=DMA rate=1/2/4/8；'
+                         'lka=5×5 DW + 7×7 空洞 DW 门控大核注意力残差；'
+                         'dma_deep/dma_shallow=仅深两级或仅浅三级挂 DMA（位置归因）；'
+                         '只改编码器，FCCF/解码器不动')
+parser.add_argument('--dec_conv', type=str, default='std',
+                    choices=['std', 'ds', 'as2', 'msads', 'msar', 'dma', 'pwres',
+                             'drdac', 'dmadr', 'lk', 'lk5', 'lk9', 'lk11', 'dmalink',
+                             'dma8', 'lka'],
+                    help='同上，替换解码器四个 _PlainUp 内的双卷积；FCCF 不动')
 parser.add_argument('--fcanet', type=int, default=0, choices=[0, 1],
                     help='FcaNet (ICCV 2021) 复现臂：R50 编码器每个 bottleneck 残差相加前接入 '
                          'MultiSpectralAttentionLayer(top16, 7x7 tile, reduction=16)；'
@@ -943,6 +965,10 @@ if args.fd_mfea or args.fd_fgbr:
             or args.r50_fdf != 'none'):
         parser.error('--fd_mfea/--fd_fgbr 与 --fgr/--ffusion/--bdfr_v2/'
                      '--r50_fdf 互斥（单模块移植批只变一个变量）')
+if args.enc_conv != 'std' and not (args.arch == 'unet' and args.unet_style == 'plain'):
+    parser.error('--enc_conv 只接 --arch unet --unet_style plain')
+if args.dec_conv != 'std' and not (args.arch == 'unet' and args.unet_style == 'plain'):
+    parser.error('--dec_conv 只接 --arch unet --unet_style plain')
 if args.fcanet:
     # FcaNet (ICCV 2021) 复现臂：仅接 R50+DecoderCup 的 ResNet 编码器，单变量
     if args.arch != 'baseline' or args.vit_layers != 0:
@@ -1491,6 +1517,10 @@ if __name__ == "__main__":
                 snapshot_path += '_punet'
                 if args.unet_base != 64:
                     snapshot_path += '_c%d' % args.unet_base
+                if getattr(args, 'enc_conv', 'std') != 'std':
+                    snapshot_path += '_ec' + args.enc_conv
+                if getattr(args, 'dec_conv', 'std') != 'std':
+                    snapshot_path += '_dc' + args.dec_conv
             else:
                 snapshot_path += '_' + args.arch
             if args.arch == 'fdfunet' and args.fdfunet_variant != 'full':
@@ -1675,7 +1705,8 @@ if __name__ == "__main__":
         # --unet_style res 保留旧的残差版，只为复现历史读数。
         if args.unet_style == 'plain':
             from networks.unet import PlainUNet as _UNetCls
-            _extra = dict(base_channel=args.unet_base)
+            _extra = dict(base_channel=args.unet_base, enc_conv=args.enc_conv,
+                          dec_conv=args.dec_conv)
         else:
             from networks.unet import UNet as _UNetCls
             _extra = {}

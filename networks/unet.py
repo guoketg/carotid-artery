@@ -470,16 +470,275 @@ class UNet(nn.Module):
 # ---------------------------------------------------------------------------
 # 标准 U-Net（2026-11-21 起成为 --arch unet 的默认宿主，残差版退到 --unet_style res）
 # ---------------------------------------------------------------------------
-class _PlainDoubleConv(nn.Module):
-    """原版 U-Net 的双卷积块：conv3×3 + BN + ReLU，连续两次（无残差捷径）。"""
+class _MSADSConv(nn.Module):
+    """多尺度空洞逐深度可分离卷积（encoder conv 替换候选）。
+
+    depthwise 3×3 rate=1/2/4 三路并行求和 → pointwise 1×1 混通道；
+    不引入通道间空间混合，感受野随 rate 扩展。
+    """
 
     def __init__(self, in_ch, out_ch):
         super().__init__()
+        self.dw = nn.ModuleList([
+            nn.Conv2d(in_ch, in_ch, 3, padding=r, dilation=r, groups=in_ch, bias=False)
+            for r in (1, 2, 4)
+        ])
+        self.pw = nn.Conv2d(in_ch, out_ch, 1, bias=False)
+
+    def forward(self, x):
+        return self.pw(self.dw[0](x) + self.dw[1](x) + self.dw[2](x))
+
+
+class _MSARConv(nn.Module):
+    """多尺度空洞残差卷积（capacity-preserving 新卷积块）。
+
+    主路保留标准 3×3 空间卷积（不损失原容量），支路为 depthwise 3×3
+    rate=1/2/4 三路并行求和 → pointwise 1×1，末层零初始化使初始等价于标准 3×3；
+    输出 = 主路 + 支路。
+    """
+
+    def __init__(self, in_ch, out_ch):
+        super().__init__()
+        self.main = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+        self.dw = nn.ModuleList([
+            nn.Conv2d(in_ch, in_ch, 3, padding=r, dilation=r, groups=in_ch, bias=False)
+            for r in (1, 2, 4)
+        ])
+        self.pw = nn.Conv2d(in_ch, out_ch, 1, bias=False)
+        nn.init.zeros_(self.pw.weight)
+
+    def forward(self, x):
+        y = self.main(x)
+        z = self.dw[0](x) + self.dw[1](x) + self.dw[2](x)
+        return y + self.pw(z)
+
+
+class _DMAConv(nn.Module):
+    """方向性多尺度空洞卷积（DMA-Conv，本工作新设计）。
+
+    主路保留标准 3×3 卷积以维持编码器容量；支路对输入并行做纵向 (k×1)
+    与横向 (1×k) 的空洞逐深度卷积，dilation=1/2/4，六路求和后经逐点 1×1
+    （零初始化）投影到输出通道；输出 = 主路 + 支路。
+    针对超声图像中颈动脉沿纵向走行、斑块边界沿纵横方向延伸的几何特点。
+    """
+
+    def __init__(self, in_ch, out_ch, rates=(1, 2, 4)):
+        super().__init__()
+        self.main = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+        self.dw_v = nn.ModuleList([
+            nn.Conv2d(in_ch, in_ch, (3, 1), padding=(r, 0), dilation=(r, 1),
+                      groups=in_ch, bias=False)
+            for r in rates
+        ])
+        self.dw_h = nn.ModuleList([
+            nn.Conv2d(in_ch, in_ch, (1, 3), padding=(0, r), dilation=(1, r),
+                      groups=in_ch, bias=False)
+            for r in rates
+        ])
+        self.pw = nn.Conv2d(in_ch, out_ch, 1, bias=False)
+        nn.init.zeros_(self.pw.weight)
+
+    def forward(self, x):
+        y = self.main(x)
+        z = sum(m(x) for m in self.dw_v) + sum(m(x) for m in self.dw_h)
+        return y + self.pw(z)
+
+
+class _PWResConv(nn.Module):
+    """参数匹配对照：标准 3×3 主路 + 零初始化逐点 1×1 残差支路（无空洞深度支路）。
+
+    参数量与 MSAR/DMA 基本一致，用来检验增益来自多尺度深度支路还是仅来自额外 1×1 参数。
+    """
+
+    def __init__(self, in_ch, out_ch):
+        super().__init__()
+        self.main = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+        self.pw = nn.Conv2d(in_ch, out_ch, 1, bias=False)
+        nn.init.zeros_(self.pw.weight)
+
+    def forward(self, x):
+        return self.main(x) + self.pw(x)
+
+
+class _DRDACConv(nn.Module):
+    """FDFUNet (Neural Networks 2024) Eq.(1) DRDAC：双残差深度空洞卷积。
+
+    X1 = Conv3x3(X)
+    X2 = X1 + PW(X1 + ASSConv(X1))   # ASSConv: depthwise 3×3, rate=3
+    Y  = 1x1(Concat(X, X2))          # 外层残差为 concat+1×1，不是相加
+    按项目约定省略 conv bias（外层 BN 已含平移），其余逐项对齐论文。
+    """
+
+    def __init__(self, in_ch, out_ch, rate=3):
+        super().__init__()
+        self.conv = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+        self.ass = nn.Conv2d(out_ch, out_ch, 3, padding=rate, dilation=rate,
+                             groups=out_ch, bias=False)
+        self.pw = nn.Conv2d(out_ch, out_ch, 1, bias=False)
+        self.fuse = nn.Conv2d(in_ch + out_ch, out_ch, 1, bias=False)
+
+    def forward(self, x):
+        x1 = self.conv(x)
+        x2 = x1 + self.pw(x1 + self.ass(x1))
+        return self.fuse(torch.cat([x, x2], dim=1))
+
+
+class _DMADRConv(nn.Module):
+    """DRDAC 骨架 + DMA 方向性多尺度空洞支路（增量变体）。
+
+    相对原版 DRDAC 只把单个 rate=3 的同向 ASSConv 换成 rate=1/2/4 的
+    纵/横条带空洞深度支路，保留双重残差与 concat+1×1 外层融合。
+    """
+
+    def __init__(self, in_ch, out_ch):
+        super().__init__()
+        self.conv = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+        self.dw_v = nn.ModuleList([
+            nn.Conv2d(out_ch, out_ch, (3, 1), padding=(r, 0), dilation=(r, 1),
+                      groups=out_ch, bias=False)
+            for r in (1, 2, 4)])
+        self.dw_h = nn.ModuleList([
+            nn.Conv2d(out_ch, out_ch, (1, 3), padding=(0, r), dilation=(1, r),
+                      groups=out_ch, bias=False)
+            for r in (1, 2, 4)])
+        self.pw = nn.Conv2d(out_ch, out_ch, 1, bias=False)
+        self.fuse = nn.Conv2d(in_ch + out_ch, out_ch, 1, bias=False)
+
+    def forward(self, x):
+        x1 = self.conv(x)
+        z = (self.dw_v[0](x1) + self.dw_v[1](x1) + self.dw_v[2](x1)
+             + self.dw_h[0](x1) + self.dw_h[1](x1) + self.dw_h[2](x1))
+        x2 = x1 + self.pw(x1 + z)
+        return self.fuse(torch.cat([x, x2], dim=1))
+
+
+class _LKConv(nn.Module):
+    """大核深度卷积残差（RepLKNet/SLaK 式深度大核思想，保容量残差形态）。
+
+    Y = Conv3x3(X) + PW_{1x1, 零初始化}(DW_{7x7}(X))。
+    主路保留标准 3×3 容量；支路用 7×7 稠密深度大核扩大感受野，
+    只增加 49*C 深度参数，避免标准 7×7 卷积约 5.4 倍的参数量膨胀。
+    """
+
+    def __init__(self, in_ch, out_ch, k=7):
+        super().__init__()
+        self.main = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+        self.dw = nn.Conv2d(in_ch, in_ch, k, padding=k // 2, groups=in_ch, bias=False)
+        self.pw = nn.Conv2d(in_ch, out_ch, 1, bias=False)
+        nn.init.zeros_(self.pw.weight)
+
+    def forward(self, x):
+        return self.main(x) + self.pw(self.dw(x))
+
+
+class _DMALKConv(nn.Module):
+    """DMA 方向多尺度空洞支路 + 7×7 稠密深度大核支路（混合残差）。
+
+    Y = Conv3x3(X) + PW_{1x1, 零初始化}( Σ DMA 条带空洞 DW(X) + DW_{7x7}(X) )。
+    同时覆盖稀疏方向多尺度采样与连续大邻域，观察两类上下文是否互补。
+    """
+
+    def __init__(self, in_ch, out_ch):
+        super().__init__()
+        self.main = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+        self.dw_v = nn.ModuleList([
+            nn.Conv2d(in_ch, in_ch, (3, 1), padding=(r, 0), dilation=(r, 1),
+                      groups=in_ch, bias=False)
+            for r in (1, 2, 4)])
+        self.dw_h = nn.ModuleList([
+            nn.Conv2d(in_ch, in_ch, (1, 3), padding=(0, r), dilation=(1, r),
+                      groups=in_ch, bias=False)
+            for r in (1, 2, 4)])
+        self.dw_lk = nn.Conv2d(in_ch, in_ch, 7, padding=3, groups=in_ch, bias=False)
+        self.pw = nn.Conv2d(in_ch, out_ch, 1, bias=False)
+        nn.init.zeros_(self.pw.weight)
+
+    def forward(self, x):
+        z = (sum(m(x) for m in self.dw_v) + sum(m(x) for m in self.dw_h)
+             + self.dw_lk(x))
+        return self.main(x) + self.pw(z)
+
+
+class _LKAConv(nn.Module):
+    """大核注意力残差（VAN 的 LKA 思想简化适配：5×5 DW + 7×7 空洞 DW 门控）。
+
+    Y = Conv3x3(X) + PW_{1x1, 零初始化}(X ⊙ σ(Conv1x1(GELU(Conv1x1(DW7_d3(DW5(X)))))))。
+    与纯加性深度大核残差（lk）对照：考察门控式大核注意力的增益。
+    """
+
+    def __init__(self, in_ch, out_ch):
+        super().__init__()
+        self.main = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+        self.dw = nn.Conv2d(in_ch, in_ch, 5, padding=2, groups=in_ch, bias=False)
+        self.dw_d = nn.Conv2d(in_ch, in_ch, 7, padding=9, dilation=3,
+                              groups=in_ch, bias=False)
+        self.proj1 = nn.Conv2d(in_ch, in_ch, 1, bias=False)
+        self.proj2 = nn.Conv2d(in_ch, in_ch, 1, bias=False)
+        self.pw = nn.Conv2d(in_ch, out_ch, 1, bias=False)
+        nn.init.zeros_(self.pw.weight)
+
+    def forward(self, x):
+        att = self.dw_d(self.dw(x))
+        att = torch.sigmoid(self.proj2(F.gelu(self.proj1(att))))
+        return self.main(x) + self.pw(x * att)
+
+
+def _make_enc_conv(in_ch, out_ch, kind):
+    """编码器/解码器 3×3 卷积替换：std/ds/as2/msads/msar/dma/pwres/drdac/dmadr/lk*/lka。"""
+    if kind == 'std':
+        return nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+    if kind == 'ds':
+        return nn.Sequential(
+            nn.Conv2d(in_ch, in_ch, 3, padding=1, groups=in_ch, bias=False),
+            nn.Conv2d(in_ch, out_ch, 1, bias=False),
+        )
+    if kind == 'as2':
+        return nn.Sequential(
+            nn.Conv2d(in_ch, in_ch, 3, padding=2, dilation=2, groups=in_ch, bias=False),
+            nn.Conv2d(in_ch, out_ch, 1, bias=False),
+        )
+    if kind == 'msads':
+        return _MSADSConv(in_ch, out_ch)
+    if kind == 'msar':
+        return _MSARConv(in_ch, out_ch)
+    if kind == 'dma':
+        return _DMAConv(in_ch, out_ch)
+    if kind == 'pwres':
+        return _PWResConv(in_ch, out_ch)
+    if kind == 'drdac':
+        return _DRDACConv(in_ch, out_ch)
+    if kind == 'dmadr':
+        return _DMADRConv(in_ch, out_ch)
+    if kind == 'lk':
+        return _LKConv(in_ch, out_ch, k=7)
+    if kind == 'lk5':
+        return _LKConv(in_ch, out_ch, k=5)
+    if kind == 'lk9':
+        return _LKConv(in_ch, out_ch, k=9)
+    if kind == 'lk11':
+        return _LKConv(in_ch, out_ch, k=11)
+    if kind == 'dmalink':
+        return _DMALKConv(in_ch, out_ch)
+    if kind == 'dma8':
+        return _DMAConv(in_ch, out_ch, rates=(1, 2, 4, 8))
+    if kind == 'lka':
+        return _LKAConv(in_ch, out_ch)
+    raise ValueError('未知 enc_conv 变体: %r' % (kind,))
+
+
+class _PlainDoubleConv(nn.Module):
+    """原版 U-Net 的双卷积块：conv3×3 + BN + ReLU，连续两次（无残差捷径）。
+
+    conv_kind 可在编码器侧替换为逐深度可分离/空洞/多尺度空洞卷积。
+    """
+
+    def __init__(self, in_ch, out_ch, conv_kind='std'):
+        super().__init__()
         self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False),
+            _make_enc_conv(in_ch, out_ch, conv_kind),
             nn.BatchNorm2d(out_ch),
             nn.ReLU(inplace=True),
-            nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False),
+            _make_enc_conv(out_ch, out_ch, conv_kind),
             nn.BatchNorm2d(out_ch),
             nn.ReLU(inplace=True),
         )
@@ -491,10 +750,10 @@ class _PlainDoubleConv(nn.Module):
 class _PlainDown(nn.Module):
     """原版下采样：MaxPool2d(2) + 双卷积（零参数池化，不是 stride-2 卷积）。"""
 
-    def __init__(self, in_ch, out_ch):
+    def __init__(self, in_ch, out_ch, enc_conv='std'):
         super().__init__()
         self.pool = nn.MaxPool2d(2)
-        self.conv = _PlainDoubleConv(in_ch, out_ch)
+        self.conv = _PlainDoubleConv(in_ch, out_ch, enc_conv)
 
     def forward(self, x):
         return self.conv(self.pool(x))
@@ -503,10 +762,10 @@ class _PlainDown(nn.Module):
 class _PlainUp(nn.Module):
     """原版上采样：双线性插值到 skip 尺寸 → 1×1 降维（无 BN、无激活）→ concat → 双卷积。"""
 
-    def __init__(self, in_ch, skip_ch, out_ch):
+    def __init__(self, in_ch, skip_ch, out_ch, dec_conv='std'):
         super().__init__()
         self.reduce = nn.Conv2d(in_ch, out_ch, 1, bias=False)
-        self.conv = _PlainDoubleConv(out_ch + skip_ch, out_ch)
+        self.conv = _PlainDoubleConv(out_ch + skip_ch, out_ch, dec_conv)
 
     def forward(self, x, skip):
         x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
@@ -537,7 +796,7 @@ class PlainUNet(nn.Module):
                  dec_wrmm=0, dec_wrmm_op="haar", dec_wrmm_mlkm=0, dec_wrmm_nolf=0,
                  asr=False, eff=False, sdf="none", ds=False,
                  unc_gate=0, unc_gate_ew=0.5, unc_gate_mfloor=0.1,
-                 **_ignored):
+                 enc_conv="std", dec_conv="std", **_ignored):
         super().__init__()
         unsupported = {"asr": asr, "eff": eff,
                        "sdf": sdf != "none", "ds": ds}
@@ -551,18 +810,27 @@ class PlainUNet(nn.Module):
         self.base_channel = int(base_channel)
         c0, c1, c2, c3, c4 = (self.base_channel * m for m in (1, 2, 4, 8, 16))
 
-        # 编码器：stem 双卷积 → 4 次 MaxPool+双卷积
-        self.l1_1 = _PlainDoubleConv(in_channels, c0)
-        self.l1_2 = _PlainDown(c0, c1)
-        self.l2_1 = _PlainDown(c1, c2)
-        self.l3_1 = _PlainDown(c2, c3)
-        self.l4_1 = _PlainDown(c3, c4)
+        # 编码器：stem 双卷积 → 4 次 MaxPool+双卷积；enc_conv 只替换编码器卷积
+        # dma_deep/dma_shallow 用于增益位置归因：深两级(l3_1/l4_1)或浅三级(l1_1/l1_2/l2_1)挂 DMA
+        if enc_conv == 'dma_deep':
+            enc_kinds = ('std', 'std', 'std', 'dma', 'dma')
+        elif enc_conv == 'dma_shallow':
+            enc_kinds = ('dma', 'dma', 'dma', 'std', 'std')
+        else:
+            enc_kinds = (enc_conv,) * 5
+        self.enc_conv = enc_conv
+        self.l1_1 = _PlainDoubleConv(in_channels, c0, enc_kinds[0])
+        self.l1_2 = _PlainDown(c0, c1, enc_kinds[1])
+        self.l2_1 = _PlainDown(c1, c2, enc_kinds[2])
+        self.l3_1 = _PlainDown(c2, c3, enc_kinds[3])
+        self.l4_1 = _PlainDown(c3, c4, enc_kinds[4])
 
         # 解码器：与残差版同名同序（d5_1 先上采样，d4_1 出该级特征，依此类推）
-        self.d5_1 = _PlainUp(c4, c3, c3)
-        self.d4_1 = _PlainUp(c3, c2, c2)
-        self.d3_1 = _PlainUp(c2, c1, c1)
-        self.d2_1 = _PlainUp(c1, c0, c0)
+        self.dec_conv = dec_conv
+        self.d5_1 = _PlainUp(c4, c3, c3, dec_conv)
+        self.d4_1 = _PlainUp(c3, c2, c2, dec_conv)
+        self.d3_1 = _PlainUp(c2, c1, c1, dec_conv)
+        self.d2_1 = _PlainUp(c1, c0, c0, dec_conv)
         self.d1_2 = nn.Conv2d(c0, num_classes, 1)
 
         dec_chs = (c3, c2, c1, c0)                 # 28²/512 → 224²/64
