@@ -624,3 +624,5 @@ ep200 指标（Dice / ASSD / HD、参数量、训练耗时）**完整表见 [res
 - 2026-12-17 02:20：WMREN 6 臂完成（bs16、ce_dice46、A0 100ep）：SPARC 89.28±0.18 / 0.164 / 0.883 / 2.20；Zhongnan 91.45±0.11 / 0.134 / 0.570 / 1.53。已回填表 2 并加表注（WMREN 为 bs16，与 XNet 等的 bs8 不同）。
 
 - 2026-12-17 04:18：SegNet-U-Net 与 Swin-UNet 12 臂完成（bs16，ImageNet 预训练，A0 100ep）：SegNet 88.73/0.176/0.920/2.27（SPARC）、90.60/0.149/0.667/1.70（ZN）；Swin 90.48/0.144/0.717/1.93、91.92/0.128/0.557/1.50。Swin-UNet 在 U-Net 宿主上四项指标均优于 Ours，已在表 2 与正文如实写明（参数与预训练不对等：34.5M+ImageNet 对 7.2M 从零）。
+
+- 2026-12-17 23:05：从 origin/main 移植 DMA-Conv（方向性多尺度空洞：标准 3×3 主路 + 纵/横 3×1、1×3 空洞逐深度支路 rate=1/2/4，1×1 投影零初始化，初始等价标准卷积）到 networks/unet.py，新增 --enc_conv/--dec_conv（只接 --arch unet --unet_style plain）。队列 scripts\queue_dma_fccf.ps1 已启动：DMA 挂编码器 + FCCF 挂解码器，u32 宿主、bs16、A0 100ep、3 seed × 2 数据集 = 6 臂。CPU 冒烟：模块级与标准 3×3 逐位一致（max|diff|=0）、7.24M→7.79M（+0.55M）；GPU 1 epoch 冒烟峰值 5382 MiB。

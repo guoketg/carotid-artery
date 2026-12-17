@@ -471,16 +471,58 @@ class UNet(nn.Module):
 # ---------------------------------------------------------------------------
 # 标准 U-Net（2026-11-21 起成为 --arch unet 的默认宿主，残差版退到 --unet_style res）
 # ---------------------------------------------------------------------------
-class _PlainDoubleConv(nn.Module):
-    """原版 U-Net 的双卷积块：conv3×3 + BN + ReLU，连续两次（无残差捷径）。"""
+class _DMAConv(nn.Module):
+    """方向性多尺度空洞卷积（DMA-Conv）。
 
-    def __init__(self, in_ch, out_ch):
+    主路保留标准 3×3 卷积以维持容量；支路对输入并行做纵向 (k×1) 与横向 (1×k)
+    的空洞逐深度卷积，dilation=1/2/4，六路求和后经逐点 1×1（零初始化）投影到输出
+    通道；输出 = 主路 + 支路。零初始化使该块在初始时与标准 3×3 卷积逐位等价。
+    """
+
+    def __init__(self, in_ch, out_ch, rates=(1, 2, 4)):
+        super().__init__()
+        self.main = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+        self.dw_v = nn.ModuleList([
+            nn.Conv2d(in_ch, in_ch, (3, 1), padding=(r, 0), dilation=(r, 1),
+                      groups=in_ch, bias=False)
+            for r in rates
+        ])
+        self.dw_h = nn.ModuleList([
+            nn.Conv2d(in_ch, in_ch, (1, 3), padding=(0, r), dilation=(1, r),
+                      groups=in_ch, bias=False)
+            for r in rates
+        ])
+        self.pw = nn.Conv2d(in_ch, out_ch, 1, bias=False)
+        nn.init.zeros_(self.pw.weight)
+
+    def forward(self, x):
+        y = self.main(x)
+        z = sum(m(x) for m in self.dw_v) + sum(m(x) for m in self.dw_h)
+        return y + self.pw(z)
+
+
+def _make_conv(in_ch, out_ch, kind):
+    """编码器/解码器 3×3 卷积替换：std=原版；dma=方向性多尺度空洞残差支路。"""
+    if kind == 'std':
+        return nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+    if kind == 'dma':
+        return _DMAConv(in_ch, out_ch)
+    raise ValueError('未知 conv 变体: %r' % (kind,))
+
+
+class _PlainDoubleConv(nn.Module):
+    """原版 U-Net 的双卷积块：conv3×3 + BN + ReLU，连续两次（无残差捷径）。
+
+    conv_kind 可在编码器/解码器侧整体替换这两个 3×3 卷积（默认 std 与原版一致）。
+    """
+
+    def __init__(self, in_ch, out_ch, conv_kind='std'):
         super().__init__()
         self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False),
+            _make_conv(in_ch, out_ch, conv_kind),
             nn.BatchNorm2d(out_ch),
             nn.ReLU(inplace=True),
-            nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False),
+            _make_conv(out_ch, out_ch, conv_kind),
             nn.BatchNorm2d(out_ch),
             nn.ReLU(inplace=True),
         )
@@ -492,10 +534,10 @@ class _PlainDoubleConv(nn.Module):
 class _PlainDown(nn.Module):
     """原版下采样：MaxPool2d(2) + 双卷积（零参数池化，不是 stride-2 卷积）。"""
 
-    def __init__(self, in_ch, out_ch):
+    def __init__(self, in_ch, out_ch, enc_conv='std'):
         super().__init__()
         self.pool = nn.MaxPool2d(2)
-        self.conv = _PlainDoubleConv(in_ch, out_ch)
+        self.conv = _PlainDoubleConv(in_ch, out_ch, enc_conv)
 
     def forward(self, x):
         return self.conv(self.pool(x))
@@ -504,10 +546,10 @@ class _PlainDown(nn.Module):
 class _PlainUp(nn.Module):
     """原版上采样：双线性插值到 skip 尺寸 → 1×1 降维（无 BN、无激活）→ concat → 双卷积。"""
 
-    def __init__(self, in_ch, skip_ch, out_ch):
+    def __init__(self, in_ch, skip_ch, out_ch, dec_conv='std'):
         super().__init__()
         self.reduce = nn.Conv2d(in_ch, out_ch, 1, bias=False)
-        self.conv = _PlainDoubleConv(out_ch + skip_ch, out_ch)
+        self.conv = _PlainDoubleConv(out_ch + skip_ch, out_ch, dec_conv)
 
     def forward(self, x, skip):
         x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
@@ -540,6 +582,7 @@ class PlainUNet(nn.Module):
                  unc_gate=0, unc_gate_ew=0.5, unc_gate_mfloor=0.1,
                  raf=False, raf_c=32, raf_pool=28,
                  ffusion=False,
+                 enc_conv="std", dec_conv="std",
                  **_ignored):
         super().__init__()
         unsupported = {"asr": asr, "eff": eff,
@@ -554,18 +597,21 @@ class PlainUNet(nn.Module):
         self.base_channel = int(base_channel)
         c0, c1, c2, c3, c4 = (self.base_channel * m for m in (1, 2, 4, 8, 16))
 
-        # 编码器：stem 双卷积 → 4 次 MaxPool+双卷积
-        self.l1_1 = _PlainDoubleConv(in_channels, c0)
-        self.l1_2 = _PlainDown(c0, c1)
-        self.l2_1 = _PlainDown(c1, c2)
-        self.l3_1 = _PlainDown(c2, c3)
-        self.l4_1 = _PlainDown(c3, c4)
+        # 编码器：stem 双卷积 → 4 次 MaxPool+双卷积；enc_conv 只替换编码器卷积，
+        # dec_conv 只替换解码器 _PlainUp 内的双卷积，FCCF（fgr）等挂载点不动。
+        self.enc_conv = enc_conv
+        self.dec_conv = dec_conv
+        self.l1_1 = _PlainDoubleConv(in_channels, c0, enc_conv)
+        self.l1_2 = _PlainDown(c0, c1, enc_conv)
+        self.l2_1 = _PlainDown(c1, c2, enc_conv)
+        self.l3_1 = _PlainDown(c2, c3, enc_conv)
+        self.l4_1 = _PlainDown(c3, c4, enc_conv)
 
         # 解码器：与残差版同名同序（d5_1 先上采样，d4_1 出该级特征，依此类推）
-        self.d5_1 = _PlainUp(c4, c3, c3)
-        self.d4_1 = _PlainUp(c3, c2, c2)
-        self.d3_1 = _PlainUp(c2, c1, c1)
-        self.d2_1 = _PlainUp(c1, c0, c0)
+        self.d5_1 = _PlainUp(c4, c3, c3, dec_conv)
+        self.d4_1 = _PlainUp(c3, c2, c2, dec_conv)
+        self.d3_1 = _PlainUp(c2, c1, c1, dec_conv)
+        self.d2_1 = _PlainUp(c1, c0, c0, dec_conv)
         self.d1_2 = nn.Conv2d(c0, num_classes, 1)
 
         dec_chs = (c3, c2, c1, c0)                 # 28²/512 → 224²/64

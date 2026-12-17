@@ -60,6 +60,13 @@ parser.add_argument('--unet_style', type=str, default='plain', choices=['plain',
 parser.add_argument('--unet_base', type=int, default=64,
                     help='--arch unet --unet_style plain 的起始通道数：64 = 原版 U-Net（28.95 M），'
                          '32 = 与同组研究生 PlainUNet 同构（7.24 M，交叉核对用）')
+parser.add_argument('--enc_conv', type=str, default='std', choices=['std', 'dma'],
+                    help='--arch unet --unet_style plain 的编码器卷积替换：std = 原版 3×3；'
+                         'dma = 标准 3×3 主路 + 方向性多尺度空洞（纵/横 3×1、1×3，rate=1/2/4）'
+                         '逐深度残差支路，1×1 投影零初始化故初始等价于标准卷积；'
+                         'FCCF（--fgr）与解码器不动')
+parser.add_argument('--dec_conv', type=str, default='std', choices=['std', 'dma'],
+                    help='同上，替换解码器四个上采样块内的双卷积；FCCF 不动')
 parser.add_argument('--allow_legacy_tu', type=int, default=0,
                     help='【默认禁用】1 = 解禁完整 TransUNet（--arch baseline 且 --vit_layers>=1，含 12 层 ViT），'
                          '只允许为复现历史读数而开。2026-11-17 口径修订：--arch baseline --vit_layers 0'
@@ -918,6 +925,13 @@ if args.raf:
 else:
     if args.raf_c != 32 or args.raf_pool != 28:
         parser.error('--raf_c/--raf_pool 只在 --raf 1 时有效（没有融合就没有公共网格）')
+if args.enc_conv != 'std' or args.dec_conv != 'std':
+    # DMA 卷积替换只接标准 U-Net 宿主；可与 FCCF（--fgr）叠加，但不得与其它
+    # 卷积级改写同时开（否则增益无法归因到 DMA）。
+    if not (args.arch == 'unet' and args.unet_style == 'plain'):
+        parser.error('--enc_conv/--dec_conv 只接 --arch unet --unet_style plain')
+    if args.asr:
+        parser.error('--enc_conv/--dec_conv 与 --asr 互斥（同为卷积级改写）')
 if args.freeze != 'none':
     # 冻结档只对「主链上的解码器改写」有定义：enc/skip 位置的改写没有独立的
     # 解码器分组，档位名会指错东西，直接拒绝
@@ -1529,6 +1543,10 @@ if __name__ == "__main__":
                 snapshot_path += '_punet'
                 if args.unet_base != 64:
                     snapshot_path += '_c%d' % args.unet_base
+                if args.enc_conv != 'std':
+                    snapshot_path += '_ec' + args.enc_conv
+                if args.dec_conv != 'std':
+                    snapshot_path += '_dc' + args.dec_conv
             else:
                 snapshot_path += '_' + args.arch
             if args.arch == 'fdfunet' and args.fdfunet_variant != 'full':
@@ -1713,7 +1731,8 @@ if __name__ == "__main__":
         # --unet_style res 保留旧的残差版，只为复现历史读数。
         if args.unet_style == 'plain':
             from networks.unet import PlainUNet as _UNetCls
-            _extra = dict(base_channel=args.unet_base)
+            _extra = dict(base_channel=args.unet_base, enc_conv=args.enc_conv,
+                          dec_conv=args.dec_conv)
         else:
             from networks.unet import UNet as _UNetCls
             _extra = {}
