@@ -1,0 +1,197 @@
+% FCCF architecture figure (TikZ, compile with pdflatex)
+\documentclass[tikz,border=3pt]{standalone}
+\usepackage{amsmath,amssymb,graphicx}
+\usetikzlibrary{positioning,fit,backgrounds,arrows.meta,calc}
+\graphicspath{{patches/}}
+
+\definecolor{hfc}{RGB}{158,58,42}
+\definecolor{lfc}{RGB}{40,88,140}
+\definecolor{gtc}{RGB}{92,72,138}
+\definecolor{fuc}{RGB}{44,105,78}
+\definecolor{nod}{RGB}{55,55,55}
+
+\begin{document}
+\begin{tikzpicture}[font=\footnotesize, x=1mm, y=1mm, >={Latex[length=1.3mm]},
+  blk/.style={draw=nod, rounded corners=1pt, fill=white, align=center,
+              inner xsep=1.3pt, inner ysep=0.8pt, minimum height=4mm},
+  cub/.style={draw=nod, fill=white, minimum width=4.4mm, minimum height=4.4mm,
+              inner sep=0pt},
+  hfb/.style={blk, draw=hfc, fill=hfc!7},
+  lfb/.style={blk, draw=lfc, fill=lfc!7},
+  gtb/.style={blk, draw=gtc, fill=gtc!7},
+  fub/.style={blk, draw=fuc, fill=fuc!7},
+  arr/.style={->, line width=0.45pt},
+  arrh/.style={->, line width=0.45pt, hfc},
+  arrl/.style={->, line width=0.45pt, lfc},
+  arrg/.style={->, line width=0.45pt, gtc},
+  darr/.style={->, line width=0.65pt, dashed, nod},
+  darrh/.style={->, line width=0.65pt, dashed, hfc},
+  lab/.style={font=\scriptsize, text=black!65, inner sep=1pt},
+  tin/.style={font=\tiny, text=black!80, inner sep=0.5pt}]
+
+%=====================================================================
+% (b) FCCF module  (scaled down as a whole)
+%=====================================================================
+\begin{scope}[scale=0.74, transform shape]
+% ---- high-frequency branch (y=0)
+\node[cub, fill=hfc!20] (si) at (3.5,0) {};
+\node[tin, below=0.2mm of si] {$s_i$};
+\node[hfb] (K) at (16,0) {\tiny$\begin{bmatrix}0&1&0\\[1pt]1&-4&1\\[1pt]0&1&0\end{bmatrix}$};
+\node[lfb] (ab) at (27.5,0) {$|\cdot|$};
+\node[inner sep=0pt] (lap) at (37.5,0) {\includegraphics[width=5.6mm]{lap.png}};
+\node[hfb] (pool) at (52,0) {z-score\\pool $2{\times}2$};
+\node[cub, fill=hfc!20] (hf) at (92,0) {};
+\node[tin, above=0.3mm of hf] {HF};
+\draw[arrh] (si) -- (K);   \draw[arrh] (K) -- (ab);
+\draw[arrh] (ab) -- (lap); \draw[arrh] (lap) -- (pool);
+\draw[arrh] (pool) -- (hf);
+% ---- low-frequency branch (y=-12.5)
+\node[cub, fill=lfc!20] (xd) at (3.5,-12.5) {};
+\node[tin, left=0.5mm of xd] {$x$};
+\node[inner sep=0pt] (haar) at (15,-12.5) {\includegraphics[width=5.6mm]{haar.png}};
+\node[tin, below=0.2mm of haar] {Haar};
+\node[lfb] (keep) at (26.5,-12.5) {keep LL};
+\node[inner sep=0pt] (lfm) at (38,-12.5) {\includegraphics[width=5.6mm]{lf.png}};
+\node[lfb] (ups) at (51,-12.5) {bilinear up};
+\node[cub, fill=lfc!20] (lf) at (88,-12.5) {};
+\node[tin, above=0.3mm of lf] {LF};
+\draw[arrl] (xd) -- (haar); \draw[arrl] (haar) -- (keep);
+\draw[arrl] (keep) -- (lfm); \draw[arrl] (lfm) -- (ups);
+\draw[arrl] (ups) -- (lf);
+
+%=====================================================================
+% channel concat: single tri-colour symbol C  (inputs: x, HF, LF)
+%=====================================================================
+\coordinate (Cc) at (11.5,-31);
+\draw[line width=1.2pt, black!35] ($(Cc)+(150:3.9)$) arc (150:270:3.9);
+\draw[line width=1.2pt, lfc]     ($(Cc)+(270:3.9)$) arc (270:390:3.9);
+\draw[line width=1.2pt, hfc]     ($(Cc)+(30:3.9)$)  arc (30:150:3.9);
+\node[font=\footnotesize] at (Cc) {C};
+% three inputs enter C from different sides: x from west, HF top-left, LF top-right
+\draw[arr]  (3.5,-31) -- ($(Cc)+(-3.9,0)$);
+\draw[arrh] (hf.south) -- (92,-18.0) -- (9.4,-18.0) -- (9.4,-27.71);
+\draw[arrl] (lf.south) -- (88,-19.2) -- (13.6,-19.2) -- (13.6,-27.71);
+\draw[arr] ($(Cc)+(3.9,0)$) -- (30,-31);
+\node[tin] at (23,-29.6) {Split};
+\node[tin] at (23,-32.4) {$3C{\times}H{\times}W$};
+
+%=====================================================================
+% contiguous channel cubes + one long spectral bar above them
+%=====================================================================
+\filldraw[draw=nod, fill=white, line width=0.45pt] (30,-33.5) rectangle (64,-28.5);
+\filldraw[draw=nod, fill=white, line width=0.45pt]
+  (30,-28.5) -- ++(1.3,1.3) -- ++(34,0) -- ++(-1.3,-1.3) -- cycle;
+\filldraw[draw=nod, fill=white, line width=0.45pt]
+  (64,-28.5) -- ++(1.3,1.3) -- ++(0,-5) -- ++(-1.3,-1.3) -- cycle;
+\foreach \dv in {38.5,47,55.5}{
+  \draw[nod, line width=0.45pt] (\dv,-33.5) -- (\dv,-28.5);
+  \draw[nod, line width=0.45pt] (\dv,-28.5) -- ++(1.3,1.3);
+}
+\foreach \xx/\lab/\ll in {34.25/0/0, 42.75/1/1, 51.25/$\cdots$/j, 59.75/$3C{-}1$/15}{
+  \node[tin] at (\xx,-31) {\lab};
+  \draw[arrg] (\xx,-28.2) -- (\xx,-23.6);
+  \node[tin, anchor=east, inner sep=0.3pt] at ({\xx-0.75},-25.4) {DCT$^{\ll}$};
+}
+% long descriptor bar: 4 channel segments, 8 cells each
+\foreach \sx in {28.4,37.8,47.2,56.6}{
+  \foreach \kk/\cc in {0/lfc,1/lfc!60!white,2/lfc!35!white,3/hfc,4/hfc!70!white,5/black!55,6/black!32,7/yellow!90}{
+    \fill[\cc] ({\sx+\kk*1.175},-23.6) rectangle ({\sx+(\kk+1)*1.175},-21.6);}
+}
+\draw[nod, line width=0.35pt] (28.4,-23.6) rectangle (66,-21.6);
+\foreach \dv in {37.8,47.2,56.6}{ \draw[nod, line width=0.25pt] (\dv,-23.6) -- (\dv,-21.6); }
+\node[tin, anchor=east] at (27.8,-22.6) {$z\in\mathbb{R}^{3C}$};
+\coordinate (gtop) at (66,-21.6);
+% descriptor bar -> FC -> sigma -> scale (vertical arrow lands on the multiply node)
+\node[gtb] (fc) at (75,-22.6) {FC\\{\tiny$3C\!\to\!2C$}};
+\node[draw=gtc, circle, fill=gtc!12, inner sep=0.7pt] (sg) at (75,-31) {$\sigma$};
+\draw[arrg] (66,-22.6) -- (fc.west);
+\draw[arrg] (fc.south) -- (sg.north);
+\draw[arrg] (sg.south) -- (75,-42.8);
+\node[tin, anchor=west] at (75.7,-36) {$w$};
+
+%=====================================================================
+% fusion / scale (y=-45): HF,LF -> C -> (w .) -> conv -> +x -> y
+%=====================================================================
+% concat of HF and LF before the gate multiply
+\coordinate (C2) at (60,-45);
+\draw[line width=1.0pt, black!35] ($(C2)+(150:2.8)$) arc (150:270:2.8);
+\draw[line width=1.0pt, lfc]     ($(C2)+(270:2.8)$) arc (270:390:2.8);
+\draw[line width=1.0pt, hfc]     ($(C2)+(30:2.8)$)  arc (30:150:2.8);
+\node[font=\scriptsize] at (C2) {C};
+% HF (red) and LF (blue) branch lines from the corridors down into C
+\draw[arrh] (89.5,-18.0) -- (89.5,-40.2) -- (61.2,-40.2) -- (61.2,-42.47);
+\draw[arrl] (83.6,-19.2) -- (83.6,-38.0) -- (58.8,-38.0) -- (58.8,-42.47);
+\node[draw=fuc, circle, fill=fuc!12, inner sep=1pt] (mul) at (75,-45) {$\odot$};
+\node[fub] (conv) at (85,-45) {$1{\times}1$ Conv};
+\node[draw=fuc, circle, fill=fuc!12, inner sep=1pt] (add) at (96,-45) {$+$};
+\node[cub, fill=fuc!20] (yout) at (102.5,-45) {};
+\node[tin, above=0.3mm of yout] {$y$};
+\draw[arr] ($(C2)+(2.8,0)$) -- (mul);
+\draw[arr] (mul) -- (conv);
+\draw[arr] (conv) -- (add);
+\draw[arr] (add) -- (yout);
+% residual identity: solid skip arrow from the input x around the bottom into +
+\draw[arr, line width=0.55pt]
+  (xd.south) -- (3.5,-52.0) -- (96,-52.0) -- (add.south);
+
+%=====================================================================
+% legend (single row, bottom)
+%=====================================================================
+\node[lab, anchor=west] (lg) at (1.5,-56) {%
+  \tikz[baseline=-0.6ex]{\draw[arrh] (0,0)--(4mm,0);} high-freq\quad
+  \tikz[baseline=-0.6ex]{\draw[arrl] (0,0)--(4mm,0);} low-freq\quad
+  \tikz[baseline=-0.6ex]{\draw[arrg] (0,0)--(4mm,0);} spectral gate\quad
+  \tikz[baseline=-0.6ex]{\draw[arr] (0,0)--(4mm,0);} identity\quad
+  \tikz[baseline=-0.6ex]{\draw[line width=0.85pt,black!35] (150:1.5mm) arc (150:270:1.5mm);
+    \draw[line width=0.85pt,lfc] (270:1.5mm) arc (270:390:1.5mm);
+    \draw[line width=0.85pt,hfc] (30:1.5mm) arc (30:150:1.5mm);
+    \node[font=\tiny,inner sep=0pt] at (0,0) {C};} channel concat};
+
+%=====================================================================
+% (b) panel frame
+%=====================================================================
+\begin{scope}[on background layer]
+  \node[draw=nod, rounded corners=2.5pt, inner sep=2.6mm, line width=0.6pt,
+        fit=(si)(pool)(hf)(xd)(ups)(lf)(Cc)(gtop)(fc)(sg)(mul)(yout)(lg)]
+        (bpanel) {};
+\end{scope}
+\node[anchor=south west, font=\small, inner sep=1.5pt] at ($(bpanel.north west)+(0,1.0)$)
+  {\textbf{(b)} FCCF module};
+\end{scope}
+
+%=====================================================================
+% (a) decoder stage
+%=====================================================================
+\coordinate (ax0) at ($(bpanel.west |- 0,0)+(-52,0)$);
+\foreach \i/\yy in {1/-2, 2/-14, 3/-26, 4/-38}{
+  \node[lfb, minimum width=12mm, anchor=west] (e\i) at ($(ax0)+(0,\yy)$) {Encoder\i};
+  \node[blk, minimum width=9mm, anchor=west] (b\i) at ($(e\i.east)+(5mm,0)$) {Conv\i};
+  \ifnum\i=2
+    \node[hfb, minimum width=9mm, anchor=west, dashed, line width=0.9pt]
+      (f\i) at ($(b\i.east)+(5mm,0)$) {FCCF};
+  \else
+    \node[hfb, minimum width=9mm, anchor=west]
+      (f\i) at ($(b\i.east)+(5mm,0)$) {FCCF};
+  \fi
+  \draw[arrl] (e\i.east) -- (b\i.west);
+  \draw[arrh] (b\i.east) -- (f\i.west);
+  % skip leaves Encoder from its top-right edge, separated from the encoder input at top-left
+  \draw[->, line width=0.65pt, hfc] ($(e\i.north west)!0.72!(e\i.north east)$) -- ++(0,2.2) -| (f\i.north west);
+  \node[tin, above=0.2mm] at ($(e\i.east)!0.5!(b\i.west)+(0,4.4)$) {$s_\i$};
+}
+\foreach \i/\j in {1/2,2/3,3/4}{
+  \draw[arrl] ($(e\i.south west)!0.28!(e\i.south east)$) -- ($(e\j.north west)!0.28!(e\j.north east)$);
+}
+\foreach \i/\j in {1/2,2/3,3/4}{
+  \draw[arr] (f\j.north) -- ++(0,5.6) -| ($(b\i.south)+(0,-2.2)$) -- (b\i.south);
+}
+\node[anchor=south west, font=\small, inner sep=1.5pt]
+  at ($(ax0)+(0,3.3)$) {\textbf{(a)} Decoder};
+\node[lab, anchor=west, align=left]
+  at ($(ax0)+(0,-41.6)$) {$s_i$: skip feature \quad $x$: conv output};
+
+% ---- FCCF2 is itself dashed; leaders from its corners to panel corners
+\draw[darrh] (f2.north east) -- (bpanel.north west);
+\draw[darrh] (f2.south east) -- (bpanel.south west);
+\end{tikzpicture}
+\end{document}

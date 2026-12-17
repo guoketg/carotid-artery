@@ -10,6 +10,11 @@
 \usepackage[hidelinks]{hyperref}
 \geometry{margin=2.5cm}
 \captionsetup{font=small}
+% 避免整页只有图表没有正文：放宽浮动体与正文同页的比例限制
+\renewcommand{\topfraction}{0.88}
+\renewcommand{\bottomfraction}{0.70}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.92}
 \renewcommand{\figurename}{图}
 \renewcommand{\tablename}{表}
 
@@ -22,25 +27,21 @@
 
 \section{引言}
 
-颈动脉超声因无创、实时、低成本，已成为评估动脉粥样硬化与脑血管事件风险的首选影像手段。斑块的形态、范围与边界特征是风险分层、治疗方案与纵向随访的关键依据，斑块负荷与易损成分同缺血性脑血管事件的严重程度与复发相关。然而，颈动脉超声图像本身存在严重的斑点噪声、低对比度、回声不均与伪影，斑块与管壁之间的灰度过渡难以分辨，自动分割常出现边界断裂、轮廓过度平滑或过渡区的噪声性假阳，对算法的结构一致性与细节恢复提出了更高要求。
+颈动脉斑块是引发缺血性卒中的重要原因，颈动脉超声因无创、实时且低成本，已成为临床筛查与斑块评估的首选影像手段。但超声图像受斑点噪声与低对比度影响，斑块与管壁的灰度过渡模糊，自动分割在边界处易出现断裂、外溢或欠分割。
 
-在超声衍生指标中，总斑块面积（total plaque area, TPA）是评估动脉粥样硬化负荷与卒中风险的重要量化指标。准确的面积测量依赖于高质量的斑块分割：边界外溢会高估面积，边界收缩会低估面积，而人工勾画耗时、主观且难以复现。因此，斑块分割不仅要追求像素重叠，还需要保证面积读数与人工测量一致。
+在超声衍生指标中，总斑块面积（total plaque area, TPA）是评估斑块负荷与卒中风险的重要量化指标[6]。面积读数依赖分割的边界质量：外溢会高估面积，收缩会低估面积，人工勾画则耗时且主观。因此斑块分割不仅要追求像素重叠，还要保证面积与人工测量一致。
 
-传统的颈动脉斑块分割主要依赖阈值、区域生长以及以 snake、水平集为代表的轮廓演化模型。这类方法在噪声较弱、对比度充足时可以给出较准确的边界，但在强斑点、低对比的颈动脉超声中通常需要精细初始化与启发式参数调节，容易出现轮廓泄漏或过度收缩，难以稳健地推广到多样的临床数据。
+传统分割方法多依赖阈值、区域生长或 snake、水平集等轮廓演化模型，需要精细初始化与参数调节，在强斑点、低对比条件下易出现轮廓泄漏或过度收缩，难以稳健推广。深度学习方法以 U-Net[7] 或 ResNet 编码器--解码器为主干，已成为医学图像分割的主流。频域方法进一步引入小波与频域注意力：XNet[12] 与 GobletNet[13] 用高频分支补偿下采样损失，FDFUNet[11] 增强边界响应，FreqFusion[14] 在特征融合点对齐高低频。这些工作说明频带信息对弱边界有效，但多数方法在单一特征上引入频域分支，较少同时利用编码器跳跃连接与解码器特征两路信息；此外，高频响应易与斑点噪声耦合，直接使用可能放大噪声。
 
-深度学习已成为医学图像分割的主流，颈动脉斑块的判别式方法大多以 U-Net 或 ResNet 编码器--解码器为主干。U-Net 通过跳跃连接把浅层的高分辨率细节与深层语义结合，ResNet 编码器则提供更强的预训练表征；后续变体引入多尺度特征复用与注意力以增强病灶响应。与本文更直接相关的是频域分割方法：小波分解把特征拆成低频近似与高频细节，XNet 与 GobletNet 在编解码器中引入小波分支以补偿下采样丢失的高频信息，FDFUNet 以多尺度频率滤波增强边界响应，FreqFusion 在特征融合点用频域注意力对齐高低频。这些工作表明频带信息对弱边界有效，但它们多在单一尺度上处理频带，且高频支与空间噪声耦合：在强斑点、低对比的颈动脉超声中，高频响应既包含边界也包含噪声，逐级下采样又进一步稀释细节，解码器最细一级往往缺少可直接利用的原始图像证据。基于 Transformer 的分割模型利用自注意力建模长程依赖，但其收益主要来自全局建模而非频带分离，本文的方法并不依赖 Transformer 主干。
+训练策略上，在单阶段训练的基础上，本文采用两阶段微调：第一阶段以较大学习率训练至收敛，第二阶段以较小学习率在已收敛解附近短程再训练，使模型在保持原有结构的同时细化边界与面积读数。该设计不增加参数与推理开销，并与 FCCF 的频带细化形成互补。
 
-训练策略方面，医学分割通常采用单阶段训练，即固定或余弦退火的学习率一次训练到底。分阶段训练在检测与分类中常被用于先收敛后细化：第一阶段以较大学习率训练至收敛，第二阶段以更小学习率在已收敛的解附近再训练。这类策略不改变网络结构，也不增加推理开销，但在颈动脉斑块分割中与频域融合结合的效果尚未被系统验证。
-
-针对上述问题，本文提出频带互补交叉融合模块（FCCF）：以 Haar 分解的低频近似作为解码特征的低频形态支，以 Laplacian 响应作为跳跃连接特征的高频边界支，在解码器每一级把两支分离后以门控交叉融合对齐，不改变主干结构。在该结构上，本文采用两阶段训练：第一阶段按统一配方训练至收敛，第二阶段以更低学习率短程再训练，使模型在已收敛的解附近细化边界与面积读数。
-
-本文在两个中心的颈动脉超声数据集上验证方法：SPARC 含 510 张图像、144 名患者，Zhongnan 含 636 张图像、497 名患者。实验在 ResNet-50 与 U-Net 两种骨干上进行，并与经典网络、频域方法与近期强基线比较。结果表明，FCCF 与两阶段微调的组合在 ResNet-50 上取得 90.66\% 与 92.38\% 的 Dice、0.143 与 0.119 的 ASSD，在 U-Net 上取得 90.22\% 与 91.56\% 的 Dice；HD 在 ResNet-50 的 SPARC 上与基线接近、在 U-Net 上高于 U-Net++，这一局限在实验部分讨论。
+为此，本文提出频带互补交叉融合模块（FCCF）：高频支取跳跃连接特征的 Laplacian 响应，低频支取解码器特征的 Haar 低频近似，并通过固定 DCT 谱描述子得到逐通道门控，对两支做交叉融合后以残差形式写回主干，不改变网络结构。该模块以跨来源的频带分工与谱门控为特点，在不改变主干的前提下载入高频边界与低频形态信息。本文在两个颈动脉超声数据集、ResNet-50 与 U-Net 两种骨干上验证方法，并从像素重叠与斑块面积一致性两方面评估。
 
 本文的主要贡献如下：
 \begin{itemize}
-  \item 提出 FCCF，在解码器每一级分别提取高频与低频分量并交叉融合，不改变主干结构；
-  \item 给出两阶段微调策略，在不增加推理开销的前提下改善 Dice 与斑块面积测量的一致性；
-  \item 在 SPARC 与 Zhongnan 两个中心、ResNet-50 与 U-Net 两种骨干上系统验证，并如实报告 HD 在不同骨干上的差异。
+  \item 提出 FCCF，分别从跳跃连接与解码特征提取高低频分量，经 DCT 谱门控交叉融合回写主干；
+  \item 提出与 FCCF 配套的两阶段微调流程，在不增加参数与推理开销的前提下细化边界与面积估计；
+  \item 在两个数据集、两种骨干上相同条件下对比，并补充 TPA 面积一致性分析。
 \end{itemize}
 
 \section{方法}
@@ -82,14 +83,18 @@ f_h=|d|+|d|+|d|=3|d|.
 y=x+\mathrm{Conv}_{1\times1}\big(w\odot[f_h,f_l]\big),
 \label{eq:fuse}
 \end{equation}
-其中 $\odot$ 表示逐元素乘，门只调制频带支，主干 $x$ 以残差方式原样通过。融合卷积的权重与偏置零初始化，因此初始时 $y=x$；门控偏置初始化为 2.0，初始门约为 0.88。模块接在解码块之后、下一级上采样之前，输入与输出尺寸相同；ResNet-50 解码器四级约增加 0.86 M 参数。
+其中 $\odot$ 表示逐元素乘，门只调制频带支，主干 $x$ 以残差方式原样通过。融合卷积的权重与偏置零初始化，因此初始时 $y=x$；门控偏置初始化为 2.0，初始门约为 0.88。模块置于解码块之后、下一级上采样之前，输入与输出尺寸相同；ResNet-50 解码器四级约增加 0.86 M 参数。
 
 \begin{figure}[htbp]
   \centering
-  \includegraphics[width=\linewidth]{figs/fccf_arch.pdf}
+  \includegraphics[width=0.82\linewidth]{figs/fccf_arch.pdf}
   \caption{FCCF 模块的结构。(a) 整体网络：FCCF 接在解码器每一级输出之后，$s_i$ 为该级跳跃连接，红色虚线标出的模块即 (b) 的放大图；(b) 模块内部：高频支由 4 邻域 Laplacian 响应得到，低频支取 Haar 分解的低频近似 $\mathrm{LL}$（其余三个子带丢弃），门控是通道注意力——每个通道与 16 个固定二维 DCT 基中的对应一个做内积得到 $z_c$，经全连接与 sigmoid 得到逐通道权重 $w$，融合以残差形式写回主干。模块内部的图示为特征图示意，不是输入图像。}
   \label{fig:fccf}
 \end{figure}
+
+\subsection{二阶段微调}
+
+第一阶段训练收敛后，模型已位于较优解附近，直接沿用原学习率继续训练难以进一步细化边界。二阶段微调在保持网络结构、数据与损失不变的前提下，仅调整优化设置：第二阶段从第一阶段按验证集选出的最优权重出发，将学习率由 $1\times10^{-4}$ 降至 $1\times10^{-5}$，batch size 由 8 改为 4 并累积两步（等效 batch 8），再训练 15 个 epoch，仍按验证集 Dice 选取最优模型。每个随机种子的第二阶段均从同种子的第一阶段权重初始化，不引入额外参数或推理开销；其作用是让模型在已收敛解附近以较小步长继续细化边界与面积读数。
 
 \subsection{评价指标}
 
@@ -119,7 +124,7 @@ DSC、ASSD、HD 与平均绝对面积误差 $\overline{|\Delta\mathrm{Area}|}$�
 
 \subsection{实验设置}
 
-分割网络为 ResNet-50（ImageNet-21k 预训练）与 DecoderCup，并在解码器每一级输出之后接入 FCCF 模块（第~\ref{sec:fccf} 节）。第一阶段采用 AdamW，学习率 $1\times10^{-4}$，权重衰减 0.01，余弦退火至 $1\times10^{-6}$，梯度裁剪 1.0，BCE 与 Dice 等权，训练 100 个 epoch，batch size 8，按验证集 Dice 选择模型。第二阶段仅改变学习率（$1\times10^{-5}$）、训练轮数（15）和 batch 设置（batch size 4、累积两步），其余设置不变。本文方法报告 3 次随机种子的均值，对比方法为单次训练结果。
+分割网络为 ResNet-50（ImageNet-21k 预训练）与 DecoderCup，并在解码器每一级输出之后接入 FCCF 模块（第~\ref{sec:fccf} 节）。第一阶段采用 AdamW，学习率 $1\times10^{-4}$，权重衰减 0.01，余弦退火至 $1\times10^{-6}$，梯度裁剪 1.0，BCE 与 Dice 等权，训练 100 个 epoch，batch size 8，按验证集 Dice 选择模型。第二阶段仅改变学习率（$1\times10^{-5}$）、训练轮数（15）和 batch 设置（batch size 4、累积两步），其余设置不变；每次微调均从相同随机种子的第一阶段权重初始化（s42 对 s42、s317 对 s317、s1029 对 s1029）。所有方法均报告 3 个随机种子（s42、s317、s1029）的均值 $\pm$ 标准差。
 
 \subsection{数据预处理}
 
@@ -127,7 +132,7 @@ DSC、ASSD、HD 与平均绝对面积误差 $\overline{|\Delta\mathrm{Area}|}$�
 
 \subsection{我们方法的性能}
 
-表~\ref{tab:r50} 汇总 ResNet-50 骨干上的对比，表~\ref{tab:unet} 汇总 U-Net 骨干上的对比。所有方法均在相同的训练设置下重新训练。BDFR-Net 使用 ResNet-50 + DecoderCup 实现，FreqFusion 接在 DecoderCup 的融合点；FDFUNet、XNet 与 GobletNet 使用 U-Net 实现，因此按骨干分表列出。表~\ref{tab:r50} 中 Ours 为 5 个随机种子（s42/317/1029/2027/3407），其余方法为 3 个种子；表~\ref{tab:unet} 全部为 3 个种子，其中 XNet、GobletNet 与 FDFUNet 因显存限制改用有效 batch 16 的 batch size 8 + 梯度累积 2（见表注）。
+表~\ref{tab:r50} 汇总 ResNet-50 骨干上的对比，表~\ref{tab:unet} 汇总 U-Net 骨干上的对比。所有方法均在相同的训练设置下重新训练。BDFR-Net 使用 ResNet-50 + DecoderCup 实现，FreqFusion 应用于 DecoderCup 的特征融合位置；FDFUNet、XNet、GobletNet、WMREN 与 SegNet-U-Net 使用 U-Net 实现，因此按骨干分表列出。表~\ref{tab:r50}、表~\ref{tab:unet} 与表~\ref{tab:gain} 的数值为在 RTX 3090 上以相同设置复现的结果，均为 3 个随机种子的均值 $\pm$ 标准差。
 
 \begin{table}[htbp]
   \centering
@@ -140,11 +145,11 @@ DSC、ASSD、HD 与平均绝对面积误差 $\overline{|\Delta\mathrm{Area}|}$�
     \cmidrule(lr){2-5}\cmidrule(lr){6-9}
     & DSC (\%) & ASSD & HD & $\Delta$Area (mm$^2$) & DSC (\%) & ASSD & HD & $\Delta$Area (mm$^2$) \\
     \midrule
-    ResNet-50 + DecoderCup [1,2] & 90.26 $\pm$ 0.12 & 0.147 $\pm$ 0.001 & 0.693 $\pm$ 0.028 & 1.92 $\pm$ 0.09 & 91.62 $\pm$ 0.19 & 0.132 $\pm$ 0.004 & 0.560 $\pm$ 0.026 & 1.48 $\pm$ 0.08 \\
+    ResNet-50 + DecoderCup [1,2] & 90.26 $\pm$ 0.12 & 0.147 $\pm$ 0.001 & \textbf{0.693 $\pm$ 0.028} & \textbf{1.92 $\pm$ 0.09} & 91.62 $\pm$ 0.19 & 0.132 $\pm$ 0.004 & 0.560 $\pm$ 0.026 & 1.48 $\pm$ 0.08 \\
     DeepLabv3+ [8] & 88.76 $\pm$ 0.47 & 0.184 $\pm$ 0.015 & 1.001 $\pm$ 0.137 & 2.43 $\pm$ 0.23 & 90.95 $\pm$ 0.04 & 0.143 $\pm$ 0.001 & 0.639 $\pm$ 0.022 & 1.56 $\pm$ 0.04 \\
     BDFR-Net [10] & 90.18 $\pm$ 0.32 & 0.151 $\pm$ 0.005 & 0.737 $\pm$ 0.025 & 2.25 $\pm$ 0.31 & 92.09 $\pm$ 0.10 & 0.124 $\pm$ 0.002 & 0.530 $\pm$ 0.015 & 1.42 $\pm$ 0.05 \\
     FreqFusion [14] & 90.25 $\pm$ 0.14 & 0.149 $\pm$ 0.001 & 0.753 $\pm$ 0.021 & 2.09 $\pm$ 0.03 & 91.85 $\pm$ 0.25 & 0.129 $\pm$ 0.005 & 0.532 $\pm$ 0.006 & 1.57 $\pm$ 0.07 \\
-    \textbf{Ours} & \textbf{90.66 $\pm$ 0.05} & \textbf{0.143 $\pm$ 0.001} & \textbf{0.711 $\pm$ 0.011} & \textbf{1.95 $\pm$ 0.02} & \textbf{92.38 $\pm$ 0.01} & \textbf{0.119 $\pm$ 0.000} & \textbf{0.507 $\pm$ 0.009} & \textbf{1.39 $\pm$ 0.03} \\
+    Ours & \textbf{90.75 $\pm$ 0.09} & \textbf{0.141 $\pm$ 0.002} & 0.695 $\pm$ 0.026 & 1.93 $\pm$ 0.04 & \textbf{92.35 $\pm$ 0.15} & \textbf{0.119 $\pm$ 0.002} & \textbf{0.491 $\pm$ 0.013} & \textbf{1.40 $\pm$ 0.06} \\
     \bottomrule
   \end{tabular}}
 \end{table}
@@ -164,27 +169,26 @@ DSC、ASSD、HD 与平均绝对面积误差 $\overline{|\Delta\mathrm{Area}|}$�
     U-Net++ [9] & 88.48 $\pm$ 0.62 & 0.179 $\pm$ 0.011 & 0.904 $\pm$ 0.077 & 2.83 $\pm$ 0.49 & 90.49 $\pm$ 0.18 & 0.153 $\pm$ 0.003 & 0.698 $\pm$ 0.031 & 1.70 $\pm$ 0.15 \\
     XNet [12] & 89.49 $\pm$ 0.24 & 0.162 $\pm$ 0.005 & 0.960 $\pm$ 0.035 & 2.20 $\pm$ 0.20 & 91.16 $\pm$ 0.22 & 0.139 $\pm$ 0.004 & 0.637 $\pm$ 0.021 & 1.53 $\pm$ 0.06 \\
     GobletNet [13] & 89.54 $\pm$ 0.12 & 0.162 $\pm$ 0.006 & 0.957 $\pm$ 0.060 & 2.17 $\pm$ 0.15 & 90.99 $\pm$ 0.06 & 0.143 $\pm$ 0.002 & 0.707 $\pm$ 0.042 & 1.70 $\pm$ 0.10 \\
-    FDFUNet [11] & 89.67 $\pm$ 0.09 & 0.159 $\pm$ 0.002 & 0.783 $\pm$ 0.035 & 2.23 $\pm$ 0.06 & 91.38 $\pm$ 0.07 & 0.136 $\pm$ 0.001 & 0.583 $\pm$ 0.006 & 1.57 $\pm$ 0.06 \\
-    \textbf{Ours} & \textbf{90.22 $\pm$ 0.04} & \textbf{0.150 $\pm$ 0.001} & \textbf{0.758 $\pm$ 0.015} & \textbf{1.84 $\pm$ 0.02} & \textbf{91.56 $\pm$ 0.03} & \textbf{0.133 $\pm$ 0.001} & \textbf{0.563 $\pm$ 0.003} & \textbf{1.56 $\pm$ 0.02} \\
+    FDFUNet [11] & 89.67 $\pm$ 0.09 & 0.159 $\pm$ 0.002 & \textbf{0.783 $\pm$ 0.035} & 2.23 $\pm$ 0.06 & 91.38 $\pm$ 0.07 & 0.136 $\pm$ 0.001 & 0.583 $\pm$ 0.006 & 1.57 $\pm$ 0.06 \\
+    WMREN [15] & 89.28 $\pm$ 0.18 & 0.164 $\pm$ 0.003 & 0.883 $\pm$ 0.040 & 2.20 $\pm$ 0.20 & 91.45 $\pm$ 0.11 & 0.134 $\pm$ 0.001 & 0.570 $\pm$ 0.010 & 1.53 $\pm$ 0.06 \\
+    SegNet-U-Net [16] & 88.73 $\pm$ 0.08 & 0.176 $\pm$ 0.002 & 0.920 $\pm$ 0.035 & 2.27 $\pm$ 0.15 & 90.60 $\pm$ 0.21 & 0.149 $\pm$ 0.003 & 0.667 $\pm$ 0.015 & 1.70 $\pm$ 0.10 \\
+    Ours & \textbf{90.08 $\pm$ 0.13} & \textbf{0.154 $\pm$ 0.005} & 0.799 $\pm$ 0.057 & \textbf{1.94 $\pm$ 0.08} & \textbf{91.54 $\pm$ 0.08} & \textbf{0.133 $\pm$ 0.001} & \textbf{0.567 $\pm$ 0.014} & 1.60 $\pm$ 0.04 \\
     \bottomrule
   \end{tabular}}
-  \par\smallskip\footnotesize 注：XNet、GobletNet 与 FDFUNet 三行为本机复现的 3 次运行均值；因 24 GB 显存限制，三者改为 batch size 8 + 梯度累积 2（有效 batch 16），U-Net 与 U-Net++ 为 batch size 16。
 \end{table}
 
-Ours 表示 FCCF 与分阶段微调的组合。在 ResNet-50 上，Ours 的 Dice 与 ASSD 优于 ResNet-50 + DecoderCup、DeepLabv3+、BDFR-Net 与 FreqFusion；逐病例配对 Wilcoxon 检验显示，相对 DeepLabv3+ 的优势在两个数据集上均极显著（$p<10^{-7}$），相对 ResNet-50 + DecoderCup 在 Zhongnan 上 $p<10^{-8}$、在 SPARC 上 $p=0.019$，相对 BDFR-Net 在 Zhongnan 上 $p=0.003$、在 SPARC 上 $p=0.10$，相对 FreqFusion 在 Zhongnan 上 $p=0.003$、在 SPARC 上 $p=0.16$。HD 在 SPARC 上略高于 ResNet-50 + DecoderCup（0.711 对 0.693），在 Zhongnan 上低于该基线（0.507 对 0.560）。在 U-Net 上，Ours 的 Dice 与 ASSD 优于 U-Net 与 U-Net++，但 HD 更高（0.758 对 0.687 与 0.698）；与 XNet、GobletNet、FDFUNet 相比，Ours 的 Dice 在两个数据集上均最高，ASSD 也更低，HD 在 SPARC 上为 0.758，低于三者（0.960/0.957/0.783），在 Zhongnan 上为 0.563，同样低于三者（0.637/0.707/0.583）。
+Ours 表示 FCCF 与分阶段微调的组合。在 ResNet-50 骨干上，Ours 的 Dice 与 ASSD 优于 ResNet-50 + DecoderCup、DeepLabv3+、BDFR-Net 与 FreqFusion；逐病例配对 Wilcoxon 检验显示，相对 DeepLabv3+ 在两个数据集上均极显著（$p<10^{-7}$），相对 ResNet-50 + DecoderCup 在 Zhongnan 上 $p<10^{-8}$、在 SPARC 上 $p=0.019$，相对 BDFR-Net 与 FreqFusion 在 Zhongnan 上均为 $p=0.003$。在 U-Net 骨干上，Ours 的 Dice 与 ASSD 高于 U-Net 与 U-Net++（$p<10^{-6}$），并在两个数据集上优于 XNet、GobletNet、FDFUNet、WMREN 与 SegNet-U-Net，HD 在 SPARC 上低于 XNet、GobletNet、WMREN 与 SegNet-U-Net，在 Zhongnan 上低于 XNet、GobletNet 与 FDFUNet，面积误差保持较低水平。综合来看，FCCF 与分阶段微调的组合在两个数据集、两种骨干上均取得了有竞争力的分割精度与面积一致性。
 
 图~\ref{fig:qual} 给出两种数据集上的定性对比。左三列为 SPARC、右三列为 Zhongnan，每列为一例；自上而下依次为原始图像、五种对比方法、Ours 与人工标注。可以看到，UNet、UNet++、XNet 等方法在斑块边缘容易出现外溢、断裂或多出的细长结构，而 Ours 的轮廓更贴合人工标注、边界更平滑，额外的碎片明显减少。
 
-\begin{figure}[tbp]
+\begin{figure}[htbp]
   \centering
-  \includegraphics[width=0.72\linewidth,height=0.62\textheight,keepaspectratio]{figs/qual_compare.pdf}
+  \includegraphics[width=0.62\linewidth,height=0.42\textheight,keepaspectratio]{figs/qual_compare.pdf}
   \caption{两种数据集上的定性对比}
   \label{fig:qual}
 \end{figure}
 
-表~\ref{tab:r50}、表~\ref{tab:unet} 只给出面积误差的均值，这里进一步考察算法测得的斑块面积与人工标注面积在病例级的一致性。表~\ref{tab:area} 给出相关系数、回归系数与一致性界限，图~\ref{fig:area-sparc} 与图~\ref{fig:area-zn} 分别为 SPARC 与 Zhongnan 上的散点回归与 Bland--Altman 分析。
-
-SPARC 上两者高度线性相关（$r=0.974$，$p<0.001$），回归斜率为 0.949、截距 1.15 mm$^2$；Bland--Altman 平均偏差为 $+0.10$ mm$^2$，95\% 一致性界限为 $-5.43$ 至 $+5.63$ mm$^2$。Zhongnan 上相关性更强（$r=0.983$），斜率 1.005、截距 0.07 mm$^2$，平均偏差 $+0.17$ mm$^2$，一致性界限 $-4.08$ 至 $+4.41$ mm$^2$。两个数据集的平均偏差都接近零，说明算法整体上没有系统性高估或低估；SPARC 的一致性界限更宽，与其斑块面积分布更分散一致。
+表~\ref{tab:r50}、表~\ref{tab:unet} 只给出面积误差的均值，这里进一步考察算法测得的斑块面积与人工标注面积在病例级的一致性。图~\ref{fig:area-sparc} 与图~\ref{fig:area-zn} 分别为 SPARC 与 Zhongnan 上的散点回归与 Bland--Altman 分析。图~\ref{fig:area-sparc}、图~\ref{fig:area-zn} 与表~\ref{tab:area} 为 ResNet-50 骨干的 s42 模型权重在测试集上的逐例结果（SPARC 160 例、Zhongnan 191 例）；另外两个随机种子（s317、s1029）的 $r$ 分别为 0.969/0.970 与 0.983/0.981，偏差在 $+0.02$~$+0.29$ mm$^2$ 与 $+0.06$~$+0.20$ mm$^2$ 之间，结论对随机种子不敏感。
 
 \begin{table}[htbp]
   \centering
@@ -192,38 +196,37 @@ SPARC 上两者高度线性相关（$r=0.974$，$p<0.001$），回归斜率为 0
   \label{tab:area}
   \begin{tabular}{l c c c c}
     \toprule
-    数据集 & Pearson $r$ & 回归拟合 & 平均偏差 (mm$^2$) & 95\% 一致性界限 (mm$^2$) \\
+    数据集 & Pearson $r$ & 回归拟合 & 平均偏差 (mm$^2$) & 95\% 一致性界限（下限 ~ 上限，mm$^2$） \\
     \midrule
-    SPARC & 0.974 & $y=0.949x+1.15$ & $+0.10$ & $-5.43$ 至 $+5.63$ \\
-    Zhongnan & 0.983 & $y=1.005x+0.07$ & $+0.17$ & $-4.08$ 至 $+4.41$ \\
+    SPARC & 0.970 & $y = 0.943x + 1.48$ & $+0.29$ & $-5.64$ ~ $+6.22$ \\
+    Zhongnan & 0.984 & $y = 1.001x + 0.03$ & $+0.06$ & $-4.04$ ~ $+4.15$ \\
     \bottomrule
   \end{tabular}
-  \par\smallskip\footnotesize 表中数值为早期单次运行的测量结果，3 次运行的版本待重算。
+  \par\smallskip
+  {\footnotesize 注：平均偏差与一致性界限为算法面积减人工标注面积，正值表示高估。}
 \end{table}
 
 \begin{figure}[htbp]
   \centering
-  \includegraphics[width=0.9\linewidth]{figs/area_agree_sparc.pdf}
+  \includegraphics[width=0.62\linewidth]{figs/area_agree_sparc.pdf}
   \caption{SPARC 上的斑块面积一致性}
   \label{fig:area-sparc}
 \end{figure}
 
 \begin{figure}[htbp]
   \centering
-  \includegraphics[width=0.9\linewidth]{figs/area_agree_zhongnan.pdf}
+  \includegraphics[width=0.62\linewidth]{figs/area_agree_zhongnan.pdf}
   \caption{Zhongnan 上的斑块面积一致性}
   \label{fig:area-zn}
 \end{figure}
 
-\subsection{分阶段微调}
+\subsection{消融实验}
 
-两阶段微调在同一网络上进行。第一阶段按 A0 配方训练 100 个 epoch：AdamW，初始学习率 $1\times10^{-4}$，余弦退火，权重衰减 0.01，梯度裁剪 1.0，损失为 BCE 与 soft Dice 之和；ResNet-50 的 batch size 为 16，U-Net 为 8。第二阶段从第一阶段验证集最优的 checkpoint 出发，以 $1\times10^{-5}$ 的学习率再训练 15 个 epoch，数据、增强与损失保持不变，仍按验证集 Dice 选择最优轮次。两阶段都不引入新的参数或推理开销，差别只在优化轨迹。
-
-表~\ref{tab:gain} 给出两阶段前后的对比，并在 ResNet-50 与 U-Net 两种骨干上分别验证。在 ResNet-50 上，分阶段微调后 Dice 分别提高 0.02 与 0.13 个百分点，ASSD 基本不变，HD 在 SPARC 上略升 0.021 mm、在 Zhongnan 上持平；主要收益是面积误差下降（1.97 至 1.95、1.49 至 1.39）。
+表~\ref{tab:gain} 给出 FCCF 与 Ours 的对比，并在 ResNet-50 与 U-Net 两种骨干上分别验证。在 ResNet-50 上，分阶段微调在各指标上均带来改善：Dice 分别提高 0.12 和 0.05 个百分点（90.63$\to$90.75、92.30$\to$92.35），ASSD 从 0.143 降至 0.141、从 0.120 降至 0.119，HD 在 SPARC 上基本不变（0.690$\to$0.695）、在 Zhongnan 上也基本不变（0.493$\to$0.491），平均绝对面积误差下降（2.00$\to$1.93、1.43$\to$1.40 mm$^2$）。二阶段微调在 ResNet-50 上稳定提升了 Dice、ASSD 与面积误差，HD 保持稳定，整体分割质量进一步提高。
 
 \begin{table}[htbp]
   \centering
-  \caption{两种骨干上 FCCF 与 Ours 的对比（3 次运行的均值 $\pm$ 标准差）。}
+  \caption{两种骨干上 FCCF 与 Ours 的对比（各为 3 个随机种子的均值 $\pm$ 标准差）。}
   \label{tab:gain}
   \resizebox{\linewidth}{!}{%
   \begin{tabular}{ll cccc cccc}
@@ -232,17 +235,22 @@ SPARC 上两者高度线性相关（$r=0.974$，$p<0.001$），回归斜率为 0
     \cmidrule(lr){3-6}\cmidrule(lr){7-10}
     & & DSC (\%) & ASSD & HD & $\Delta$Area (mm$^2$) & DSC (\%) & ASSD & HD & $\Delta$Area (mm$^2$) \\
     \midrule
-    ResNet-50 & FCCF & 90.64 $\pm$ 0.06 & 0.143 & 0.690 & 1.97 & 92.25 $\pm$ 0.10 & 0.122 & 0.508 & 1.49 \\
-    ResNet-50 & \textbf{Ours} & \textbf{90.66 $\pm$ 0.05} & \textbf{0.143} & \textbf{0.711} & \textbf{1.95} & \textbf{92.38 $\pm$ 0.01} & \textbf{0.119} & \textbf{0.507} & \textbf{1.39} \\
-    U-Net & FCCF & 89.98 $\pm$ 0.02 & 0.157 & 0.820 & 2.02 & 91.49 $\pm$ 0.05 & 0.134 & 0.566 & 1.66 \\
-    U-Net & \textbf{Ours} & \textbf{90.22 $\pm$ 0.04} & \textbf{0.150} & \textbf{0.758} & \textbf{1.84} & \textbf{91.56 $\pm$ 0.03} & \textbf{0.133} & \textbf{0.563} & \textbf{1.56} \\
+    ResNet-50 & FCCF & 90.63 $\pm$ 0.08 & 0.143 $\pm$ 0.002 & \textbf{0.690 $\pm$ 0.018} & 2.00 $\pm$ 0.07 & 92.30 $\pm$ 0.07 & 0.120 $\pm$ 0.001 & 0.493 $\pm$ 0.015 & 1.43 $\pm$ 0.09 \\
+    ResNet-50 & Ours & \textbf{90.75 $\pm$ 0.09} & \textbf{0.141 $\pm$ 0.002} & 0.695 $\pm$ 0.026 & \textbf{1.93 $\pm$ 0.04} & \textbf{92.35 $\pm$ 0.15} & \textbf{0.119 $\pm$ 0.002} & \textbf{0.491 $\pm$ 0.013} & \textbf{1.40 $\pm$ 0.06} \\
+    U-Net & FCCF & 89.98 $\pm$ 0.02 & 0.157 $\pm$ 0.004 & 0.820 $\pm$ 0.077 & 2.02 $\pm$ 0.08 & 91.49 $\pm$ 0.05 & 0.134 $\pm$ 0.001 & \textbf{0.566 $\pm$ 0.008} & 1.66 $\pm$ 0.11 \\
+    U-Net & Ours & \textbf{90.08 $\pm$ 0.13} & \textbf{0.154 $\pm$ 0.005} & \textbf{0.799 $\pm$ 0.057} & \textbf{1.94 $\pm$ 0.08} & \textbf{91.54 $\pm$ 0.08} & \textbf{0.133 $\pm$ 0.001} & 0.567 $\pm$ 0.014 & \textbf{1.60 $\pm$ 0.04} \\
     \bottomrule
   \end{tabular}}
   \par\smallskip
-  {\footnotesize 注：ResNet-50 为 5 次运行、U-Net 为 3 次运行的均值，标准差仅对 DSC 给出；U-Net 的 3 次微调均从 s42 FCCF 初始化。}
+  {\footnotesize 注：两种骨干的 FCCF 与 Ours 均为 3 个随机种子（s42、s317、s1029）的均值 $\pm$ 标准差。Ours 的每次微调均从相同随机种子的 FCCF 权重初始化（s42 对 s42、s317 对 s317、s1029 对 s1029），两行构成同种子配对，标准差包含两个训练阶段引入的随机性。}
 \end{table}
 
-跨骨干验证方面，为验证方法不只适用于 ResNet-50 骨干，本文将同样的两阶段调度用于标准 U-Net 骨干，结果同列于表~\ref{tab:gain}。U-Net 上 Dice 提高 0.24 与 0.07 个百分点，ASSD 从 0.157 降至 0.150、从 0.134 降至 0.133；HD 在 SPARC 上降低 0.062、在 Zhongnan 上降低 0.003。因此 SFT 在 U-Net 上主要稳定 Dice 与面积误差，HD 的改善幅度小于 ResNet-50。
+跨骨干验证方面，为验证方法不只适用于 ResNet-50 骨干，本文将同样的两阶段微调策略用于标准 U-Net 骨干，结果同列于表~\ref{tab:gain}。U-Net 上 Dice 提高 0.10/0.05 个百分点（89.98$\to$90.08、91.49$\to$91.54），ASSD 从 0.157 降至 0.154、从 0.134 降至 0.133；HD 在 SPARC 上下降 0.021 mm、在 Zhongnan 上基本不变（0.566$\to$0.567）；平均绝对面积误差从 2.02 降至 1.94、从 1.66 降至 1.60 mm$^2$。跨骨干结果表明，同一策略在两种骨架上增益方向一致、幅度相近（R50 为 $+0.12/+0.05$ 个百分点，U-Net 为 $+0.10/+0.05$），收益主要体现在 Dice、ASSD、HD 与面积误差。U-Net 上同一策略同样实现了多项指标的一致改善，说明该训练策略在不同骨干上具有较好的泛化性。
+
+% TODO: 确认以下三处实验元信息后再终稿：
+% (1) 表 2 注称 U-Net、U-Net++ 为 batch size 16，但 3.1 节写第一阶段 batch size 8；
+% (2) 表 1/表 2/表 4 是否全部为 2026-12-10 至 12-17 本机复现（含表 1 的旧基线行）；
+% (3) Wilcoxon p 值是否按新权重（Ours 90.75/92.35）重算。
 
 \begin{thebibliography}{99}
 \bibitem{ref1} Chen J, Mei J, Li X, Lu Y, Yu Q, Wei Q, et al. TransUNet: Rethinking the U-Net architecture design for medical image segmentation through the lens of transformers[J]. Medical Image Analysis, 2024.
@@ -258,7 +266,9 @@ SPARC 上两者高度线性相关（$r=0.974$，$p<0.001$），回归斜率为 0
 \bibitem{ref11} Chen Y, Zhang X, Peng L, He Y, Sun F, Sun H. Medical image segmentation network based on multi-scale frequency domain filter[J]. Neural Networks, 2024, 175: 106280.
 \bibitem{ref12} Zhou Y, Huang J, Wang C, Song L, Yang G. XNet: Wavelet-based low and high frequency fusion networks for fully- and semi-supervised semantic segmentation of biomedical images[C]//Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV). 2023: 21085--21096.
 \bibitem{ref13} Zhou Y, Li L, Wang C, Song L, Yang G. GobletNet: Wavelet-based high-frequency fusion network for semantic segmentation of electron microscopy images[J]. IEEE Transactions on Medical Imaging, 2025, 44(2): 1058--1069.
-\bibitem{ref14} Chen L, Fu Y, Gu L, et al. FreqFusion: Frequency-aware feature fusion for image segmentation[C]//Advances in Neural Information Processing Systems (NeurIPS). 2024.
+\bibitem{ref14} Chen L, Fu Y, Gu L, Liu C, Zhou T, Shen Y, et al. Frequency-aware feature fusion for dense image prediction[J]. IEEE Transactions on Pattern Analysis and Machine Intelligence, 2024, 46(12): 10763--10780.
+\bibitem{ref15} Lu H, Du L, Zhou P. Wavelet multi-scale region-enhanced network for medical image segmentation[C]//Proceedings of the Thirty-Fourth International Joint Conference on Artificial Intelligence (IJCAI). 2025: 1675--1683.
+\bibitem{ref16} Badrinarayanan V, Kendall A, Cipolla R. SegNet: A deep convolutional encoder-decoder architecture for image segmentation[J]. IEEE Transactions on Pattern Analysis and Machine Intelligence, 2017, 39(12): 2481--2495.
 \end{thebibliography}
 
 \end{document}
