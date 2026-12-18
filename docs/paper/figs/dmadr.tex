@@ -1,0 +1,100 @@
+% DMADR encoder convolution block (TikZ, compile with pdflatex)
+\documentclass[tikz,border=3pt]{standalone}
+\usepackage[UTF8]{ctex}
+\usepackage{amsmath,amssymb}
+\usetikzlibrary{positioning,arrows.meta,calc}
+
+\definecolor{hfc}{RGB}{158,58,42}
+\definecolor{lfc}{RGB}{40,88,140}
+\definecolor{gtc}{RGB}{92,72,138}
+\definecolor{fuc}{RGB}{44,105,78}
+\definecolor{nod}{RGB}{55,55,55}
+
+\begin{document}
+\begin{tikzpicture}[font=\footnotesize, x=1mm, y=1mm, >={Latex[length=1.2mm]},
+  blk/.style={draw=nod, rounded corners=1pt, fill=white, align=center,
+              inner xsep=1.2pt, inner ysep=0.8pt, minimum height=6mm},
+  main/.style={blk, draw=lfc, fill=lfc!8},
+  dwb/.style={blk, draw=hfc, fill=hfc!8, font=\scriptsize, minimum height=4.6mm},
+  pw/.style={blk, draw=gtc, fill=gtc!8},
+  add/.style={draw=fuc, circle, fill=fuc!10, inner sep=1pt, minimum size=3.2mm},
+  arr/.style={->, line width=0.45pt},
+  arrl/.style={->, line width=0.45pt, lfc},
+  arrh/.style={->, line width=0.45pt, hfc},
+  arrg/.style={->, line width=0.45pt, gtc},
+  tin/.style={font=\tiny, text=black!75, inner sep=0.5pt}]
+
+% main path: x -> 3x3 Conv -> x1
+\node[blk, minimum width=6mm] (xin) at (4,22) {$x$};
+\coordinate (sp0) at (10,22);
+\draw[arr] (xin.east) -- (sp0);
+\draw[arrl] (sp0) -- (14,22);
+\node[main, minimum width=20mm] (conv) at (24,22) {3×3 Conv};
+\coordinate (x1) at (40,22);
+\fill[nod] (x1) circle (0.55mm);
+\draw[arrl] (conv.east) -- (x1);
+\node[font=\scriptsize, anchor=south west, inner sep=0.5pt] at (41.5,22.6) {$x_1$};
+
+% directional multiscale depthwise branches (on x1)
+\draw[line width=0.45pt, hfc] (x1) -- (40,3.5);
+\node[dwb, minimum width=26mm] (b1) at (57,15.5) {3×1 $\parallel$ 1×3,\ $r{=}1$};
+\node[dwb, minimum width=26mm] (b2) at (57,9.5)  {3×1 $\parallel$ 1×3,\ $r{=}2$};
+\node[dwb, minimum width=26mm] (b4) at (57,3.5)  {3×1 $\parallel$ 1×3,\ $r{=}4$};
+\foreach \b/\yy in {b1/15.5, b2/9.5, b4/3.5}{
+  \draw[arrh] (40,\yy) -- (\b.west);
+  \draw[line width=0.45pt, hfc] (\b.east) -- (75,\yy);
+}
+\draw[line width=0.45pt, hfc] (75,3.5) -- (75,15.5);
+\node[draw=hfc, circle, fill=white, inner sep=0.9pt, minimum size=3.4mm] (sg) at (79,9.5) {$\Sigma$};
+\draw[arrh] (75,9.5) -- (sg.west);
+
+% inner residual: x1 + z -> PW 1x1
+\node[add] (add1) at (86,9.5) {$+$};
+\draw[arrg] (sg.east) -- (add1.west);
+\draw[arrl] (86,22) -- (add1.north);
+\fill[nod] (86,22) circle (0.55mm);
+\node[font=\scriptsize, below=0.7mm of add1, text=black!70] {内残差};
+\node[pw, minimum width=17mm] (pw1) at (99,9.5) {1×1 Conv};
+\node[tin, below=0.2mm of pw1] {PW 投影};
+\draw[arrg] (add1.east) -- (pw1.west);
+
+% outer residual: x2 = x1 + PW(x1+z)
+\node[add] (add2) at (116,9.5) {$+$};
+\draw[arrg] (pw1.east) -- (add2.west);
+\draw[line width=0.45pt, lfc] (x1) -- (116,22);
+\draw[arrl] (116,22) -- (add2.north);
+\node[font=\scriptsize, below=0.9mm of add2, text=black!70] {外残差};
+\node[font=\scriptsize, anchor=south west, inner sep=0.5pt] at (118.1,10.5) {$x_2$};
+
+% outer fusion: concat(x, x2) -> 1x1 fuse -> BN + ReLU -> y
+\node[blk, minimum width=15mm] (cat) at (130,9.5) {Concat};
+\node[tin, below=0.5mm of cat] {$[\,x\,;\,x_2\,]$};
+\draw[arr] (add2.east) -- (cat.west);
+\node[pw, minimum width=17mm] (fuse) at (150,9.5) {1×1 Conv};
+\node[tin, below=0.2mm of fuse] {融合 fuse};
+\draw[arr] (cat.east) -- (fuse.west);
+\node[main, minimum width=17mm] (bn) at (172,9.5) {BN + ReLU};
+\draw[arrl] (fuse.east) -- (bn.west);
+\node[blk, minimum width=6mm] (yout) at (187,9.5) {$y$};
+\draw[arr] (bn.east) -- (yout.west);
+
+% original x shortcut to concat
+\draw[line width=0.45pt, nod] (sp0) -- (10,-4.5) -- (130,-4.5) -- (cat.south);
+\fill[nod] (sp0) circle (0.55mm);
+\node[font=\scriptsize, anchor=south, inner sep=0.4pt] at (70,-4.2) {$x$（直连拼接）};
+
+% title and formulas
+\node[anchor=south west, font=\small, inner sep=1pt] at (-2,27.2)
+  {\textbf{DMADR-Conv}：双残差骨架 + 方向多尺度空洞支路（DRDAC $\times$ DMA）};
+
+\node[anchor=west, font=\scriptsize, text=black!75, inner sep=1pt] at (-2,-10.0)
+  {$x_1=\mathrm{Conv}_{3\times3}(x)$，\quad
+   $z=\sum_{r\in\{1,2,4\}}\big(\mathrm{DW}^{3\times1}_{r}(x_1)+\mathrm{DW}^{1\times3}_{r}(x_1)\big)$，\quad
+   $x_2=x_1+\mathrm{PW}_{1\times1}(x_1+z)$};
+
+\node[anchor=west, font=\scriptsize, text=black!75, inner sep=1pt] at (-2,-15.0)
+  {$y=\mathrm{Conv}^{1\times1}_{\text{fuse}}\big([\,x\,;\,x_2\,]\big)$，\quad
+   $\mathrm{DW}$ 为逐深度卷积（\texttt{groups}$=C$），$[\,;\,]$ 为通道拼接};
+
+\end{tikzpicture}
+\end{document}
