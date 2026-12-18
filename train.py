@@ -675,7 +675,9 @@ parser.add_argument('--fd_fgbr', type=int, default=0,
                          'W_O 零初始化恒等起步')
 parser.add_argument('--enc_conv', type=str, default='std',
                     choices=['std', 'ds', 'as2', 'msads', 'msar', 'dma', 'pwres',
-                             'drdac', 'dmadr', 'lk', 'lk5', 'lk9', 'lk11', 'dmalink',
+                             'drdac', 'dmadr', 'dmadr_noinner', 'dmadr_nofuse',
+                             'dmadr_iso', 'dmadr_r14', 'dmadr_iso14',
+                             'lk', 'lk5', 'lk9', 'lk11', 'dmalink',
                              'dma8', 'lka', 'dma_deep', 'dma_shallow'],
                     help='--arch unet --unet_style plain 编码器卷积替换：std=原版 3×3；'
                          'ds=逐深度可分离；as2=空洞(dilation=2)逐深度可分离；'
@@ -685,6 +687,8 @@ parser.add_argument('--enc_conv', type=str, default='std',
                          'pwres=参数匹配对照：标准 3×3 主路 + 零初始化逐点 1×1 残差支路；'
                          'drdac=FDFUNet Eq.(1)：3×3 + 内残差(PW(X1+ASSConv(X1))) + 外层 concat+1×1；'
                          'dmadr=DRDAC 骨架 + DMA 方向性多尺度空洞支路；'
+                         'dmadr_noinner/dmadr_nofuse/dmadr_iso/dmadr_r14/dmadr_iso14='
+                         'DMADR 结构消融与支路简化（去内残差/去外层concat融合/各向同性/仅r=1,4）；'
                          'lk/lk5/lk9/lk11=标准 3×3 主路 + k×k 深度大核残差支路（零初始化 PW）；'
                          'dmalink=DMA 方向支路 + 7×7 深度大核混合残差；dma8=DMA rate=1/2/4/8；'
                          'lka=5×5 DW + 7×7 空洞 DW 门控大核注意力残差；'

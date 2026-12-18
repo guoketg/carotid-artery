@@ -586,29 +586,45 @@ class _DRDACConv(nn.Module):
 class _DMADRConv(nn.Module):
     """DRDAC 骨架 + DMA 方向性多尺度空洞支路（增量变体）。
 
-    相对原版 DRDAC 只把单个 rate=3 的同向 ASSConv 换成 rate=1/2/4 的
-    纵/横条带空洞深度支路，保留双重残差与 concat+1×1 外层融合。
+    默认：rate=1/2/4 的纵/横条带空洞深度支路 + 内残差 x1+z +
+    外残差 x1+PW(·) + concat+1×1 外层融合；参数开关用于结构消融。
     """
 
-    def __init__(self, in_ch, out_ch):
+    def __init__(self, in_ch, out_ch, rates=(1, 2, 4), directional=True,
+                 inner_residual=True, outer_fuse=True):
         super().__init__()
         self.conv = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
-        self.dw_v = nn.ModuleList([
-            nn.Conv2d(out_ch, out_ch, (3, 1), padding=(r, 0), dilation=(r, 1),
-                      groups=out_ch, bias=False)
-            for r in (1, 2, 4)])
-        self.dw_h = nn.ModuleList([
-            nn.Conv2d(out_ch, out_ch, (1, 3), padding=(0, r), dilation=(1, r),
-                      groups=out_ch, bias=False)
-            for r in (1, 2, 4)])
+        self.directional = bool(directional)
+        if self.directional:
+            self.dw_v = nn.ModuleList([
+                nn.Conv2d(out_ch, out_ch, (3, 1), padding=(r, 0), dilation=(r, 1),
+                          groups=out_ch, bias=False)
+                for r in rates])
+            self.dw_h = nn.ModuleList([
+                nn.Conv2d(out_ch, out_ch, (1, 3), padding=(0, r), dilation=(1, r),
+                          groups=out_ch, bias=False)
+                for r in rates])
+        else:
+            self.dw_iso = nn.ModuleList([
+                nn.Conv2d(out_ch, out_ch, 3, padding=r, dilation=r,
+                          groups=out_ch, bias=False)
+                for r in rates])
+        self.inner_residual = bool(inner_residual)
+        self.outer_fuse = bool(outer_fuse)
         self.pw = nn.Conv2d(out_ch, out_ch, 1, bias=False)
-        self.fuse = nn.Conv2d(in_ch + out_ch, out_ch, 1, bias=False)
+        if self.outer_fuse:
+            self.fuse = nn.Conv2d(in_ch + out_ch, out_ch, 1, bias=False)
 
     def forward(self, x):
         x1 = self.conv(x)
-        z = (self.dw_v[0](x1) + self.dw_v[1](x1) + self.dw_v[2](x1)
-             + self.dw_h[0](x1) + self.dw_h[1](x1) + self.dw_h[2](x1))
-        x2 = x1 + self.pw(x1 + z)
+        if self.directional:
+            z = (sum(m(x1) for m in self.dw_v)
+                 + sum(m(x1) for m in self.dw_h))
+        else:
+            z = sum(m(x1) for m in self.dw_iso)
+        x2 = x1 + self.pw(x1 + z) if self.inner_residual else x1 + self.pw(z)
+        if not self.outer_fuse:
+            return x2
         return self.fuse(torch.cat([x, x2], dim=1))
 
 
@@ -709,6 +725,16 @@ def _make_enc_conv(in_ch, out_ch, kind):
         return _DRDACConv(in_ch, out_ch)
     if kind == 'dmadr':
         return _DMADRConv(in_ch, out_ch)
+    if kind == 'dmadr_noinner':
+        return _DMADRConv(in_ch, out_ch, inner_residual=False)
+    if kind == 'dmadr_nofuse':
+        return _DMADRConv(in_ch, out_ch, outer_fuse=False)
+    if kind == 'dmadr_iso':
+        return _DMADRConv(in_ch, out_ch, directional=False)
+    if kind == 'dmadr_r14':
+        return _DMADRConv(in_ch, out_ch, rates=(1, 4))
+    if kind == 'dmadr_iso14':
+        return _DMADRConv(in_ch, out_ch, rates=(1, 4), directional=False)
     if kind == 'lk':
         return _LKConv(in_ch, out_ch, k=7)
     if kind == 'lk5':
