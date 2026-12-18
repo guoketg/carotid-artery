@@ -60,12 +60,13 @@ parser.add_argument('--unet_style', type=str, default='plain', choices=['plain',
 parser.add_argument('--unet_base', type=int, default=64,
                     help='--arch unet --unet_style plain 的起始通道数：64 = 原版 U-Net（28.95 M），'
                          '32 = 与同组研究生 PlainUNet 同构（7.24 M，交叉核对用）')
-parser.add_argument('--enc_conv', type=str, default='std', choices=['std', 'dma'],
+parser.add_argument('--enc_conv', type=str, default='std', choices=['std', 'dma', 'dmadr'],
                     help='--arch unet --unet_style plain 的编码器卷积替换：std = 原版 3×3；'
                          'dma = 标准 3×3 主路 + 方向性多尺度空洞（纵/横 3×1、1×3，rate=1/2/4）'
                          '逐深度残差支路，1×1 投影零初始化故初始等价于标准卷积；'
-                         'FCCF（--fgr）与解码器不动')
-parser.add_argument('--dec_conv', type=str, default='std', choices=['std', 'dma'],
+                         'dmadr = DRDAC 双残差骨架（内残差 + concat 外融合）× DMA 方向支路，'
+                         '属结构替换、初始不等价；FCCF（--fgr）与解码器不动')
+parser.add_argument('--dec_conv', type=str, default='std', choices=['std', 'dma', 'dmadr'],
                     help='同上，替换解码器四个上采样块内的双卷积；FCCF 不动')
 parser.add_argument('--allow_legacy_tu', type=int, default=0,
                     help='【默认禁用】1 = 解禁完整 TransUNet（--arch baseline 且 --vit_layers>=1，含 12 层 ViT），'
