@@ -60,7 +60,7 @@ parser.add_argument('--unet_style', type=str, default='plain', choices=['plain',
 parser.add_argument('--unet_base', type=int, default=64,
                     help='--arch unet --unet_style plain 的起始通道数：64 = 原版 U-Net（28.95 M），'
                          '32 = 与同组研究生 PlainUNet 同构（7.24 M，交叉核对用）')
-parser.add_argument('--enc_conv', type=str, default='std', choices=['std', 'dma', 'dmadr'],
+parser.add_argument('--enc_conv', type=str, default='std', choices=['std', 'dma', 'dmadr', 'pwres', 'drdac', 'dmadr_noinner', 'dmadr_nofuse', 'dmadr_iso', 'dmadr_r14', 'dmadr_iso14'],
                     help='--arch unet --unet_style plain 的编码器卷积替换：std = 原版 3×3；'
                          'dma = 标准 3×3 主路 + 方向性多尺度空洞（纵/横 3×1、1×3，rate=1/2/4）'
                          '逐深度残差支路，1×1 投影零初始化故初始等价于标准卷积；'
@@ -1911,3 +1911,4 @@ if __name__ == "__main__":
         trainer_ccfr(args, net, snapshot_path)
     else:
         trainer[dataset_name](args, net, snapshot_path)
+

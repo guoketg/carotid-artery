@@ -501,45 +501,111 @@ class _DMAConv(nn.Module):
         return y + self.pw(z)
 
 
-class _DMADRConv(nn.Module):
-    """DMADR-Conv：DRDAC 双残差骨架 + DMA 方向性多尺度空洞支路。
+class _PWResConv(nn.Module):
+    """参数匹配对照：标准 3×3 主路 + 零初始化逐点 1×1 残差支路。
 
-    x1 = Conv3×3(x)；z = Σ_{r∈{1,2,4}} (DW^{3×1}_r(x1) + DW^{1×3}_r(x1))；
-    x2 = x1 + PW_{1×1}(x1 + z)（内残差）；y = Conv^{1×1}_fuse([x ; x2])（外残差为拼接）。
-    相对标准 3×3 卷积，本块不保持初始等价（融合层随即改变通道组合），
-    属结构替换而非残差增量，故与 DMA 的零初始化口径不同。
+    参数量与 DMA 基本一致，用来检验增益来自多尺度深度支路还是仅来自额外的 1×1 参数。
     """
 
     def __init__(self, in_ch, out_ch):
         super().__init__()
+        self.main = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+        self.pw = nn.Conv2d(in_ch, out_ch, 1, bias=False)
+        nn.init.zeros_(self.pw.weight)
+
+    def forward(self, x):
+        return self.main(x) + self.pw(x)
+
+
+class _DRDACConv(nn.Module):
+    """DRDAC（FDFUNet, Neural Networks 2024）原始块：单 rate=3 各向同性双残差。
+
+    X1 = Conv3×3(X)；X2 = X1 + PW(X1 + ASSConv(X1))（ASSConv 为 rate=3 的 3×3 深度卷积）；
+    Y = 1×1(Concat(X, X2))，外层为拼接融合而非相加；按项目约定省略卷积 bias。
+    """
+
+    def __init__(self, in_ch, out_ch, rate=3):
+        super().__init__()
         self.conv = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
-        self.dw_v = nn.ModuleList([
-            nn.Conv2d(out_ch, out_ch, (3, 1), padding=(r, 0), dilation=(r, 1),
-                      groups=out_ch, bias=False)
-            for r in (1, 2, 4)])
-        self.dw_h = nn.ModuleList([
-            nn.Conv2d(out_ch, out_ch, (1, 3), padding=(0, r), dilation=(1, r),
-                      groups=out_ch, bias=False)
-            for r in (1, 2, 4)])
+        self.ass = nn.Conv2d(out_ch, out_ch, 3, padding=rate, dilation=rate,
+                             groups=out_ch, bias=False)
         self.pw = nn.Conv2d(out_ch, out_ch, 1, bias=False)
         self.fuse = nn.Conv2d(in_ch + out_ch, out_ch, 1, bias=False)
 
     def forward(self, x):
         x1 = self.conv(x)
-        z = (self.dw_v[0](x1) + self.dw_v[1](x1) + self.dw_v[2](x1)
-             + self.dw_h[0](x1) + self.dw_h[1](x1) + self.dw_h[2](x1))
-        x2 = x1 + self.pw(x1 + z)
+        x2 = x1 + self.pw(x1 + self.ass(x1))
+        return self.fuse(torch.cat([x, x2], dim=1))
+
+
+class _DMADRConv(nn.Module):
+    """DMADR-Conv：DRDAC 双残差骨架 + DMA 方向性多尺度空洞支路。
+
+    x1 = Conv3×3(x)；z = Σ_r (DW^{3×1}_r(x1) + DW^{1×3}_r(x1))；
+    x2 = x1 + PW_{1×1}(x1 + z)（内残差）；y = Conv^{1×1}_fuse([x ; x2])（外残差为拼接）。
+    相对标准 3×3 卷积不保持初始等价，属结构替换而非残差增量。
+    directional/inner_residual/outer_fuse/rates 为结构消融开关（2026-12-18 与 main 68cb768 对齐）。
+    """
+
+    def __init__(self, in_ch, out_ch, rates=(1, 2, 4), directional=True,
+                 inner_residual=True, outer_fuse=True):
+        super().__init__()
+        self.conv = nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
+        self.directional = bool(directional)
+        if self.directional:
+            self.dw_v = nn.ModuleList([
+                nn.Conv2d(out_ch, out_ch, (3, 1), padding=(r, 0), dilation=(r, 1),
+                          groups=out_ch, bias=False)
+                for r in rates])
+            self.dw_h = nn.ModuleList([
+                nn.Conv2d(out_ch, out_ch, (1, 3), padding=(0, r), dilation=(1, r),
+                          groups=out_ch, bias=False)
+                for r in rates])
+        else:
+            self.dw_iso = nn.ModuleList([
+                nn.Conv2d(out_ch, out_ch, 3, padding=r, dilation=r,
+                          groups=out_ch, bias=False)
+                for r in rates])
+        self.inner_residual = bool(inner_residual)
+        self.outer_fuse = bool(outer_fuse)
+        self.pw = nn.Conv2d(out_ch, out_ch, 1, bias=False)
+        if self.outer_fuse:
+            self.fuse = nn.Conv2d(in_ch + out_ch, out_ch, 1, bias=False)
+
+    def forward(self, x):
+        x1 = self.conv(x)
+        if self.directional:
+            z = sum(m(x1) for m in self.dw_v) + sum(m(x1) for m in self.dw_h)
+        else:
+            z = sum(m(x1) for m in self.dw_iso)
+        x2 = x1 + self.pw(x1 + z) if self.inner_residual else x1 + self.pw(z)
+        if not self.outer_fuse:
+            return x2
         return self.fuse(torch.cat([x, x2], dim=1))
 
 
 def _make_conv(in_ch, out_ch, kind):
-    """编码器/解码器 3×3 卷积替换：std=原版；dma=DMA 残差支路；dmadr=DRDAC×DMA 结构替换。"""
+    """编码器/解码器 3×3 卷积替换：std 原版；dma/pwres 残差增量；drdac/dmadr* 结构替换。"""
     if kind == 'std':
         return nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False)
     if kind == 'dma':
         return _DMAConv(in_ch, out_ch)
+    if kind == 'pwres':
+        return _PWResConv(in_ch, out_ch)
+    if kind == 'drdac':
+        return _DRDACConv(in_ch, out_ch)
     if kind == 'dmadr':
         return _DMADRConv(in_ch, out_ch)
+    if kind == 'dmadr_noinner':
+        return _DMADRConv(in_ch, out_ch, inner_residual=False)
+    if kind == 'dmadr_nofuse':
+        return _DMADRConv(in_ch, out_ch, outer_fuse=False)
+    if kind == 'dmadr_iso':
+        return _DMADRConv(in_ch, out_ch, directional=False)
+    if kind == 'dmadr_r14':
+        return _DMADRConv(in_ch, out_ch, rates=(1, 4))
+    if kind == 'dmadr_iso14':
+        return _DMADRConv(in_ch, out_ch, rates=(1, 4), directional=False)
     raise ValueError('未知 conv 变体: %r' % (kind,))
 
 
